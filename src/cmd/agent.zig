@@ -80,7 +80,8 @@ const md_section = md_begin ++
     \\proves each port against the original's recorded behavior.
     \\
     \\1. `plan` gives the order (callees first, hot code first) and the next command.
-    \\2. `init <file> <function>`, then `record <unit>`; `fuzz <unit>` finds more inputs.
+    \\2. `init <file> <function>`, then `record <unit>`; `coverage <unit>` lists lines no
+    \\   case executes, and `fuzz <unit>` finds more inputs.
     \\3. Write `zig-port/<unit>/src/port.zig`; run `diff <unit>` until every case matches.
     \\4. `gate <unit>` must pass. Do not edit `cases.jsonl` to make a port pass.
     \\5. `bridge <unit>`, then `integrate <unit> -- <test command>` to switch callers to

@@ -2,9 +2,14 @@
 //!
 //!   JavaScript / TypeScript  port.node (a native Node-API addon for this
 //!                            platform) + port.wasm (portable fallback) +
-//!                            index.mjs (+ index.d.ts)
-//!   Python                   native shared library + port.py, loaded with
-//!                            the standard library's ctypes
+//!                            index.cjs (the binding) + index.mjs (its ES
+//!                            module entry) (+ index.d.ts)
+//!   Python                   _zaport.pyd / _zaport.so (a native CPython
+//!                            extension for this platform) + a shared library
+//!                            loaded with ctypes (portable fallback) + port.py
+//!
+//! `--targets` also cross-compiles the native artifacts for other platforms
+//! into bridge/<platform>/, where the bindings look first.
 //!
 //! Both bindings keep the original function's name and parameters. After
 //! building, every recorded case is replayed through the binding, so the
@@ -22,21 +27,89 @@ const unit_mod = @import("../unit.zig");
 const diff = @import("diff.zig");
 const Io = std.Io;
 
-const js_template = @embedFile("../assets/bridge.mjs");
+const cjs_template = @embedFile("../assets/bridge.cjs");
+const esm_template = @embedFile("../assets/bridge.mjs");
 const py_template = @embedFile("../assets/bridge.py");
 const napi_source = @embedFile("../assets/napi.zig");
+const cpython_source = @embedFile("../assets/cpython.zig");
 
 pub const flags = [_]cli.Flag{
     .{ .name = "optimize", .value = "MODE", .help = "debug, safe, fast (default) or small" },
     .{ .name = "no-verify", .help = "skip replaying the recorded cases through the binding" },
-    .{ .name = "no-native", .help = "JS/TS: build only the WebAssembly binding, not the native Node addon" },
+    .{ .name = "no-native", .help = "build only the portable binding (WebAssembly, or ctypes for Python)" },
+    .{ .name = "targets", .value = "LIST", .help = "also cross-compile for these platforms: all, or a list like linux-x64,darwin-arm64" },
 };
 
-pub const native_lib_name = switch (builtin.os.tag) {
-    .windows => "port.dll",
-    .macos, .ios => "libport.dylib",
-    else => "libport.so",
+/// A platform the native artifacts can be cross-compiled for, named like
+/// Node's `${process.platform}-${process.arch}`.
+pub const Platform = struct {
+    name: []const u8,
+    /// Zig target triple. Linux targets glibc 2.17, so the artifacts load on
+    /// glibc distributions from 2014 on; musl falls back to the portable binding.
+    triple: []const u8,
+    os: std.Target.Os.Tag,
 };
+
+pub const platforms = [_]Platform{
+    .{ .name = "linux-x64", .triple = "x86_64-linux-gnu.2.17", .os = .linux },
+    .{ .name = "linux-arm64", .triple = "aarch64-linux-gnu.2.17", .os = .linux },
+    .{ .name = "darwin-x64", .triple = "x86_64-macos.11.0", .os = .macos },
+    .{ .name = "darwin-arm64", .triple = "aarch64-macos.11.0", .os = .macos },
+    .{ .name = "win32-x64", .triple = "x86_64-windows", .os = .windows },
+    .{ .name = "win32-arm64", .triple = "aarch64-windows", .os = .windows },
+};
+
+/// The platform this binary runs on, or null when it is not in `platforms`.
+pub const host_platform: ?[]const u8 = blk: {
+    const os = switch (builtin.os.tag) {
+        .linux => "linux",
+        .macos => "darwin",
+        .windows => "win32",
+        else => break :blk null,
+    };
+    const arch = switch (builtin.cpu.arch) {
+        .x86_64 => "x64",
+        .aarch64 => "arm64",
+        else => break :blk null,
+    };
+    break :blk os ++ "-" ++ arch;
+};
+
+/// Parses `--targets`: "all" or a comma-separated list of platform names.
+pub fn parseTargets(a: std.mem.Allocator, text: []const u8) error{ OutOfMemory, UnknownTarget }![]const Platform {
+    var out: std.ArrayList(Platform) = .empty;
+    var it = std.mem.tokenizeAny(u8, text, ", ");
+    while (it.next()) |name| {
+        if (std.mem.eql(u8, name, "all")) {
+            for (platforms) |p| try appendUnique(a, &out, p);
+            continue;
+        }
+        const p = for (platforms) |p| {
+            if (std.mem.eql(u8, p.name, name)) break p;
+        } else return error.UnknownTarget;
+        try appendUnique(a, &out, p);
+    }
+    return out.items;
+}
+
+fn appendUnique(a: std.mem.Allocator, out: *std.ArrayList(Platform), p: Platform) !void {
+    for (out.items) |q| if (std.mem.eql(u8, q.name, p.name)) return;
+    try out.append(a, p);
+}
+
+pub fn nativeLibName(os: std.Target.Os.Tag) []const u8 {
+    return switch (os) {
+        .windows => "port.dll",
+        .macos, .ios => "libport.dylib",
+        else => "libport.so",
+    };
+}
+
+pub fn pythonExtName(os: std.Target.Os.Tag) []const u8 {
+    return if (os == .windows) "_zaport.pyd" else "_zaport.so";
+}
+
+pub const native_lib_name = nativeLibName(builtin.os.tag);
 
 pub fn renderBridgeZig(a: std.mem.Allocator, function: []const u8) ![]u8 {
     var aw: Io.Writer.Allocating = .init(a);
@@ -67,6 +140,28 @@ pub fn renderBridgeZig(a: std.mem.Allocator, function: []const u8) ![]u8 {
         \\
         \\export fn za_call_batch(args: [*]const u8, len: usize, out_len: *usize) ?[*]u8 {
         \\    return B.callBatch(args, len, out_len);
+        \\}
+        \\
+    );
+    return aw.toOwnedSlice();
+}
+
+/// The entry file of the native CPython extension (src/bridge_py.zig).
+pub fn renderPyZig(a: std.mem.Allocator, function: []const u8) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(a);
+    const w = &aw.writer;
+    try w.writeAll(
+        \\// Generated by zig-anything bridge. Do not edit.
+        \\// Native CPython extension entry point; see cpython.zig.
+        \\const cpython = @import("cpython.zig");
+        \\const port = @import("port.zig");
+        \\
+        \\comptime {
+        \\    @export(&cpython.Module(port.
+    );
+    try lang.writeZigIdent(w, function);
+    try w.writeAll(
+        \\).init, .{ .name = "PyInit__zaport" });
         \\}
         \\
     );
@@ -141,47 +236,80 @@ fn writeFile(c: *cli.Ctx, p: []const u8, data: []const u8) cli.Reported!void {
 }
 
 const Target = enum {
-    /// src/bridge.zig -> bridge/port.wasm (JS/TS)
+    /// src/bridge.zig -> port.wasm (JS/TS)
     wasm,
-    /// src/bridge.zig -> bridge/port.dll / libport.so / libport.dylib (Python)
+    /// src/bridge.zig -> port.dll / libport.so / libport.dylib (Python, ctypes)
     native_lib,
-    /// src/bridge_node.zig -> bridge/port.node (JS/TS)
+    /// src/bridge_node.zig -> port.node (JS/TS)
     node_addon,
+    /// src/bridge_py.zig -> _zaport.pyd / _zaport.so (Python)
+    python_ext,
 
-    fn output(t: Target) []const u8 {
+    fn fileName(t: Target, os: std.Target.Os.Tag) []const u8 {
         return switch (t) {
-            .wasm => "bridge/port.wasm",
-            .native_lib => "bridge/" ++ native_lib_name,
-            .node_addon => "bridge/port.node",
+            .wasm => "port.wasm",
+            .native_lib => nativeLibName(os),
+            .node_addon => "port.node",
+            .python_ext => pythonExtName(os),
         };
+    }
+
+    /// Where the artifact goes, relative to the unit: bridge/<file> for this
+    /// machine, bridge/<platform>/<file> for a cross-compiled one.
+    fn output(t: Target, a: std.mem.Allocator, cross: ?Platform) ![]const u8 {
+        const p = cross orelse return std.fmt.allocPrint(a, "bridge/{s}", .{t.fileName(builtin.os.tag)});
+        return std.fmt.allocPrint(a, "bridge/{s}/{s}", .{ p.name, t.fileName(p.os) });
     }
 };
 
-/// Compiles one bridge artifact. Returns the compiler's error output, or
-/// null on success.
-fn compile(c: *cli.Ctx, u: unit_mod.Unit, t: Target, mode: unit_mod.Optimize) cli.Reported!?[]const u8 {
-    const emit = std.fmt.allocPrint(c.arena, "-femit-bin={s}", .{t.output()}) catch return c.fail("out of memory", .{});
-    const zig = u.cfg.config.zig;
-    const o = @tagName(mode);
-    const argv: []const []const u8 = switch (t) {
-        .wasm => &.{ zig, "build-exe", "src/bridge.zig", "-target", "wasm32-freestanding", "-fno-entry", "-rdynamic", "-O", o, "-fstrip", emit },
-        .native_lib => &.{ zig, "build-lib", "src/bridge.zig", "-dynamic", "-O", o, "-fstrip", emit },
-        // The addon resolves Node-API with dlsym outside Windows, so it links libc there.
-        .node_addon => if (builtin.os.tag == .windows)
-            &.{ zig, "build-lib", "src/bridge_node.zig", "-dynamic", "-O", o, "-fstrip", emit }
-        else
-            &.{ zig, "build-lib", "src/bridge_node.zig", "-dynamic", "-lc", "-O", o, "-fstrip", emit },
+/// Compiles one bridge artifact, for this machine or for `cross`. Returns
+/// the compiler's error output, or null on success.
+fn compile(c: *cli.Ctx, u: unit_mod.Unit, t: Target, mode: unit_mod.Optimize, cross: ?Platform) cli.Reported!?[]const u8 {
+    const oom = "out of memory";
+    const out = t.output(c.arena, cross) catch return c.fail(oom, .{});
+    const emit = std.fmt.allocPrint(c.arena, "-femit-bin={s}", .{out}) catch return c.fail(oom, .{});
+    const os = if (cross) |p| p.os else builtin.os.tag;
+    const root = switch (t) {
+        .wasm, .native_lib => "src/bridge.zig",
+        .node_addon => "src/bridge_node.zig",
+        .python_ext => "src/bridge_py.zig",
     };
-    const r = try proc.run(c, argv, .{
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.appendSlice(c.arena, &.{ u.cfg.config.zig, if (t == .wasm) "build-exe" else "build-lib", root, "-O", @tagName(mode), "-fstrip", emit }) catch return c.fail(oom, .{});
+    if (t == .wasm) {
+        argv.appendSlice(c.arena, &.{ "-target", "wasm32-freestanding", "-fno-entry", "-rdynamic" }) catch return c.fail(oom, .{});
+    } else {
+        argv.append(c.arena, "-dynamic") catch return c.fail(oom, .{});
+        // The native modules resolve Node-API and the Python C API with
+        // dlsym outside Windows, so they link libc there.
+        if ((t == .node_addon or t == .python_ext) and os != .windows) argv.append(c.arena, "-lc") catch return c.fail(oom, .{});
+        if (cross) |p| argv.appendSlice(c.arena, &.{ "-target", p.triple }) catch return c.fail(oom, .{});
+    }
+    const out_dir = std.fs.path.dirname(out) orelse "bridge";
+    Io.Dir.cwd().createDirPath(c.io, u.path(c.arena, out_dir)) catch {};
+    const r = try proc.run(c, argv.items, .{
         .cwd = u.dir,
         .timeout_s = u.cfg.config.timeout,
         .missing_hint = "install Zig from https://ziglang.org/download/ or set ZIG / \"zig\" in zig-anything.json",
     });
-    // Linker side products nobody loads (Windows import libraries, objects).
-    for ([_][]const u8{ "bridge/bridge.lib", "bridge/port.lib", "bridge/port.pdb", "bridge/port.wasm.o", "bridge/bridge.obj", "bridge/bridge_node.lib", "bridge/bridge_node.obj", "bridge/port.node.pdb", "bridge/port.exp" }) |leftover| {
-        Io.Dir.cwd().deleteFile(c.io, u.path(c.arena, leftover)) catch {};
-    }
+    removeLeftovers(c, u.path(c.arena, out_dir));
     return if (r.ok) null else r.stderr;
+}
+
+/// Deletes linker side products nobody loads (Windows import libraries,
+/// debug databases, objects) from a directory only zig-anything writes to.
+fn removeLeftovers(c: *cli.Ctx, dir_path: []const u8) void {
+    var dir = Io.Dir.cwd().openDir(c.io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(c.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(c.io) catch null) |e| {
+        if (e.kind != .file) continue;
+        for ([_][]const u8{ ".lib", ".pdb", ".exp", ".obj", ".o", ".ilk" }) |ext| {
+            if (std.mem.endsWith(u8, e.name, ext)) names.append(c.arena, c.arena.dupe(u8, e.name) catch continue) catch {};
+        }
+    }
+    for (names.items) |n| dir.deleteFile(c.io, n) catch {};
 }
 
 fn printCompileErrors(c: *cli.Ctx, stderr: []const u8) void {
@@ -190,12 +318,13 @@ fn printCompileErrors(c: *cli.Ctx, stderr: []const u8) void {
     c.err.flush() catch {};
 }
 
-/// The job that replays every recorded case through `binding`. With
-/// `force_wasm`, index.mjs is told to skip the native addon.
-fn verifyJob(c: *cli.Ctx, u: unit_mod.Unit, binding: []const u8, out_name: []const u8, force_wasm: bool, effects: bool) cli.Reported!proc.Job {
+/// The job that replays every recorded case through `binding`, with the
+/// backend forced through ZIG_ANYTHING_BRIDGE ("native", "wasm" or
+/// "ctypes"), so a backend that fails to load cannot hide behind another.
+fn verifyJob(c: *cli.Ctx, u: unit_mod.Unit, binding: []const u8, out_name: []const u8, backend: []const u8, effects: bool) cli.Reported!proc.Job {
     const job = try runtime.prepare(c, u, .run, u.path(c.arena, unit_mod.cases_name), u.workPath(c.arena, out_name), .{ .source = binding, .effects = effects });
     // `prepare` allocates a fresh, mutable map for every job.
-    if (force_wasm) @constCast(job.opts.environ_map.?).put("ZIG_ANYTHING_BRIDGE", "wasm") catch return c.fail("out of memory", .{});
+    @constCast(job.opts.environ_map.?).put("ZIG_ANYTHING_BRIDGE", backend) catch return c.fail("out of memory", .{});
     return job;
 }
 
@@ -220,8 +349,10 @@ pub fn compareReplay(c: *cli.Ctx, u: unit_mod.Unit, cs: []const cases_mod.Case, 
 
 pub const BuildOptions = struct {
     mode: unit_mod.Optimize = .fast,
-    /// JS/TS: also build the native Node addon.
+    /// Also build the native module (Node addon or CPython extension).
     native: bool = true,
+    /// Also cross-compile the native artifacts for these platforms.
+    targets: []const Platform = &.{},
     verify: bool = true,
     /// Compare side effects when replaying (from the recording).
     effects: bool = false,
@@ -242,9 +373,17 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     else
         .fast;
     const js = !u.isCli() and runtime.adapterOf(u).bridge == .node;
+    const targets: []const Platform = if (args.get("targets")) |t| parseTargets(c.arena, t) catch |err| switch (err) {
+        error.UnknownTarget => {
+            c.hint("platforms: all, linux-x64, linux-arm64, darwin-x64, darwin-arm64, win32-x64, win32-arm64", .{});
+            return c.fail("unknown platform in --targets '{s}'", .{t});
+        },
+        error.OutOfMemory => return c.fail("out of memory", .{}),
+    } else &.{};
     const built = (try buildAndVerify(c, u, .{
         .mode = mode,
         .native = !args.has("no-native"),
+        .targets = targets,
         .verify = !args.has("no-verify"),
         .effects = !u.isCli() and diff.effectsWanted(c, u, args),
     })) orelse return 1;
@@ -272,6 +411,7 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     if (js) {
         const spec = if (std.mem.startsWith(u8, from_src, ".")) from_src else std.fmt.allocPrint(c.arena, "./{s}", .{from_src}) catch from_src;
         c.print("\nuse it from {s}:\n  import {{ {s} }} from '{s}';\n", .{ c.rel(u.source_abs), m.function, spec });
+        c.print("  const {{ {s} }} = require('{s}.cjs');   // CommonJS\n", .{ m.function, spec[0 .. spec.len - ".mjs".len] });
     } else {
         c.print("\nuse it from {s}:\n", .{c.rel(u.source_abs)});
         c.print("  import importlib.util, os\n", .{});
@@ -302,46 +442,97 @@ pub fn buildAndVerify(c: *cli.Ctx, u: unit_mod.Unit, o: BuildOptions) cli.Report
     const bridge_dir = u.path(c.arena, "bridge");
     Io.Dir.cwd().createDirPath(c.io, bridge_dir) catch |err| return c.fail("cannot create {s}: {s}", .{ c.rel(bridge_dir), @errorName(err) });
 
-    const want_native = js and o.native;
+    const want_native = o.native;
+    const portable: Target = if (js) .wasm else .native_lib;
+    const native_target: Target = if (js) .node_addon else .python_ext;
     if (want_native) {
-        try writeFile(c, u.path(c.arena, "src/napi.zig"), napi_source);
-        try writeFile(c, u.path(c.arena, "src/bridge_node.zig"), renderNodeZig(c.arena, m.function) catch return c.fail("out of memory", .{}));
+        if (js) {
+            try writeFile(c, u.path(c.arena, "src/napi.zig"), napi_source);
+            try writeFile(c, u.path(c.arena, "src/bridge_node.zig"), renderNodeZig(c.arena, m.function) catch return c.fail("out of memory", .{}));
+        } else {
+            try writeFile(c, u.path(c.arena, "src/cpython.zig"), cpython_source);
+            try writeFile(c, u.path(c.arena, "src/bridge_py.zig"), renderPyZig(c.arena, m.function) catch return c.fail("out of memory", .{}));
+        }
     }
 
-    c.print("compiling {s} to {s}...\n", .{ m.function, if (want_native) "a native Node addon and WebAssembly" else if (js) "WebAssembly" else "a native library" });
+    const what = if (js)
+        (if (want_native) "a native Node addon and WebAssembly" else "WebAssembly")
+    else if (want_native) "a native CPython extension and a ctypes library" else "a ctypes library";
+    c.print("compiling {s} to {s}...\n", .{ m.function, what });
     c.out.flush() catch {};
-    if (try compile(c, u, if (js) .wasm else .native_lib, mode)) |stderr| {
+    if (try compile(c, u, portable, mode, null)) |stderr| {
         printCompileErrors(c, stderr);
         c.report("bridge build failed; fix the compile errors above", .{});
         return null;
     }
     var native_ok = false;
     if (want_native) {
-        if (try compile(c, u, .node_addon, mode)) |stderr| {
-            // The WebAssembly build works everywhere, so this is not fatal.
+        if (try compile(c, u, native_target, mode, null)) |stderr| {
+            // The portable binding works everywhere, so this is not fatal.
             printCompileErrors(c, stderr);
-            c.hint("the native addon did not build; index.mjs will use WebAssembly (`--no-native` skips the attempt)", .{});
+            if (js)
+                c.hint("the native addon did not build; index.mjs will use WebAssembly (`--no-native` skips the attempt)", .{})
+            else
+                c.hint("the native extension did not build; port.py will use ctypes (`--no-native` skips the attempt)", .{});
         } else native_ok = true;
     }
-    if (!native_ok) Io.Dir.cwd().deleteFile(c.io, u.path(c.arena, "bridge/port.node")) catch {};
+    if (!native_ok) Io.Dir.cwd().deleteFile(c.io, u.path(c.arena, native_target.output(c.arena, null) catch "bridge/none")) catch {};
+
+    // Other platforms get the native module, and Python also its ctypes
+    // library; WebAssembly already runs everywhere.
+    var cross_built: std.ArrayList([]const u8) = .empty;
+    const cross_list: []const Target = if (js)
+        (if (want_native) &.{.node_addon} else &.{})
+    else if (want_native) &.{ .python_ext, .native_lib } else &.{.native_lib};
+    if (o.targets.len > 0 and cross_list.len == 0) c.hint("--targets has nothing to build with --no-native: WebAssembly already runs everywhere", .{});
+    for (o.targets) |p| {
+        if (host_platform != null and std.mem.eql(u8, p.name, host_platform.?)) continue;
+        if (cross_list.len == 0) break;
+        c.print("cross-compiling for {s}...\n", .{p.name});
+        c.out.flush() catch {};
+        for (cross_list) |t| {
+            if (try compile(c, u, t, mode, p)) |stderr| {
+                printCompileErrors(c, stderr);
+                c.report("cross-compiling for {s} failed", .{p.name});
+                return null;
+            }
+        }
+        cross_built.append(c.arena, p.name) catch {};
+    }
+    // Builds left from an earlier `--targets` would be loaded first on their
+    // platform, but no longer match the port: remove the ones not rebuilt.
+    for (platforms) |p| {
+        const rebuilt = for (cross_built.items) |name| {
+            if (std.mem.eql(u8, name, p.name)) break true;
+        } else false;
+        if (!rebuilt) Io.Dir.cwd().deleteTree(c.io, u.path(c.arena, std.fmt.allocPrint(c.arena, "bridge/{s}", .{p.name}) catch continue)) catch {};
+    }
 
     const params = paramList(c.arena, m.params) catch return c.fail("out of memory", .{});
     const binding = if (js) u.path(c.arena, "bridge/index.mjs") else u.path(c.arena, "bridge/port.py");
-    try writeFile(c, binding, fill(c.arena, if (js) js_template else py_template, m.function, params) catch return c.fail("out of memory", .{}));
+    if (js) {
+        try writeFile(c, u.path(c.arena, "bridge/index.cjs"), fill(c.arena, cjs_template, m.function, params) catch return c.fail("out of memory", .{}));
+        try writeFile(c, binding, fill(c.arena, esm_template, m.function, params) catch return c.fail("out of memory", .{}));
+    } else try writeFile(c, binding, fill(c.arena, py_template, m.function, params) catch return c.fail("out of memory", .{}));
     if (m.language == .typescript) {
         const dts = renderDts(c.arena, m) catch return c.fail("out of memory", .{});
         try writeFile(c, u.path(c.arena, "bridge/index.d.ts"), dts);
-        // TypeScript looks for the types of `./index.mjs` in index.d.mts.
+        // TypeScript looks for the types of `./index.mjs` in index.d.mts,
+        // and of `./index.cjs` in index.d.cts.
         try writeFile(c, u.path(c.arena, "bridge/index.d.mts"), dts);
+        try writeFile(c, u.path(c.arena, "bridge/index.d.cts"), dts);
     }
     c.print("{s}bridged{s} {s} -> {s}", .{ c.s(.green), c.s(.reset), m.function, c.rel(binding) });
-    for ([_]Target{ .node_addon, .wasm, .native_lib }) |t| {
-        if (t == .node_addon and !native_ok) continue;
-        if ((t == .native_lib) == js) continue;
-        const st = Io.Dir.cwd().statFile(c.io, u.path(c.arena, t.output()), .{}) catch continue;
-        c.print("  ({s}, {d} KB)", .{ std.fs.path.basename(t.output()), (st.size + 1023) / 1024 });
+    for ([_]Target{ native_target, portable }) |t| {
+        if (t == native_target and !native_ok) continue;
+        const out = t.output(c.arena, null) catch continue;
+        const st = Io.Dir.cwd().statFile(c.io, u.path(c.arena, out), .{}) catch continue;
+        c.print("  ({s}, {d} KB)", .{ std.fs.path.basename(out), (st.size + 1023) / 1024 });
     }
     c.print("\n", .{});
+    if (cross_built.items.len > 0) {
+        c.print("  also built for {s} in {s}" ++ std.fs.path.sep_str ++ "<platform>; only this machine's build is verified\n", .{ std.mem.join(c.arena, ", ", cross_built.items) catch "", c.rel(bridge_dir) });
+    }
 
     var verified = true;
     if (o.verify) {
@@ -349,20 +540,24 @@ pub fn buildAndVerify(c: *cli.Ctx, u: unit_mod.Unit, o: BuildOptions) cli.Report
         try u.ensureWorkDir(c);
         const effects = o.effects;
         // Every backend the binding can pick is checked, concurrently: the
-        // native addon (when built) and WebAssembly.
-        const Backend = struct { label: []const u8, out_name: []const u8, force_wasm: bool };
-        const backends: []const Backend = if (!js)
-            &.{.{ .label = "", .out_name = "bridge.jsonl", .force_wasm = false }}
-        else if (native_ok)
-            &.{ .{ .label = " (native addon)", .out_name = "bridge.jsonl", .force_wasm = false }, .{ .label = " (WebAssembly)", .out_name = "bridge.wasm.jsonl", .force_wasm = true } }
+        // native module (when built) and the portable one.
+        const Backend = struct { label: []const u8, out_name: []const u8, backend: []const u8 };
+        const backends: []const Backend = if (js) (if (native_ok)
+            &.{ .{ .label = " (native addon)", .out_name = "bridge.jsonl", .backend = "native" }, .{ .label = " (WebAssembly)", .out_name = "bridge.wasm.jsonl", .backend = "wasm" } }
         else
-            &.{.{ .label = "", .out_name = "bridge.jsonl", .force_wasm = true }};
+            &.{.{ .label = "", .out_name = "bridge.jsonl", .backend = "wasm" }}) else if (native_ok)
+            &.{ .{ .label = " (native extension)", .out_name = "bridge.jsonl", .backend = "native" }, .{ .label = " (ctypes)", .out_name = "bridge.ctypes.jsonl", .backend = "ctypes" } }
+        else
+            &.{.{ .label = "", .out_name = "bridge.jsonl", .backend = "ctypes" }};
         var jobs: [2]proc.Job = undefined;
-        for (backends, 0..) |bk, i| jobs[i] = try verifyJob(c, u, binding, bk.out_name, bk.force_wasm, effects);
+        for (backends, 0..) |bk, i| jobs[i] = try verifyJob(c, u, binding, bk.out_name, bk.backend, effects);
         const results = try proc.runManyQuiet(c, jobs[0..backends.len]);
         for (backends, results, 0..) |bk, res, i| {
             const r = res catch |err| return proc.reportRunError(c, jobs[i].argv, jobs[i].opts, err);
-            if (!r.ok) return runtime.reportFailure(c, u, r);
+            if (!r.ok) {
+                if (std.mem.eql(u8, bk.backend, "native")) c.hint("the native {s} built but did not load; `--no-native` builds only the portable binding", .{if (js) "addon" else "extension"});
+                return runtime.reportFailure(c, u, r);
+            }
             const v = compareReplay(c, u, cs, bk.out_name, effects);
             const ok = v.compared > 0 and v.matched == v.compared;
             c.print("{s}{d}/{d}{s} recorded cases match through the bridge{s}\n", .{ if (ok) c.s(.green) else c.s(.red), v.matched, v.compared, c.s(.reset), bk.label });
@@ -389,11 +584,30 @@ test "bridge entry file and type declarations" {
         .returns = .number_array,
     });
     try std.testing.expect(std.mem.indexOf(u8, d, "export declare function f(q: string, n?: number): number[];") != null);
-    const js = try fill(a, js_template, "f", "q, n");
-    try std.testing.expect(std.mem.indexOf(u8, js, "function f(q, n) {\n      return native.call(q, n);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, js, "function f(q, n) {\n      return call([q, n]);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, js, "export function fBatch(calls)") != null);
+    const js = try fill(a, cjs_template, "f", "q, n");
+    try std.testing.expect(std.mem.indexOf(u8, js, "function f(q, n) {\n      return zaNative.call(q, n);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "function f(q, n) {\n      return zaCall([q, n]);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "function fBatch(calls)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "module.exports = { f, fBatch, backend };") != null);
     try std.testing.expect(std.mem.indexOf(u8, js, "__NAME__") == null and std.mem.indexOf(u8, js, "__PARAMS__") == null);
+    const esm = try fill(a, esm_template, "f", "q, n");
+    try std.testing.expect(std.mem.indexOf(u8, esm, "export const f = zaBinding.f;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, esm, "export default zaBinding.f;") != null);
+    const py = try renderPyZig(a, "levenshtein");
+    try std.testing.expect(std.mem.indexOf(u8, py, "@export(&cpython.Module(port.levenshtein).init, .{ .name = \"PyInit__zaport\" });") != null);
     const node = try renderNodeZig(a, "fuzzyScore");
     try std.testing.expect(std.mem.indexOf(u8, node, "@export(&napi.Addon(port.fuzzyScore).init, .{ .name = \"napi_register_module_v1\" });") != null);
+}
+
+test "--targets parsing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(@as(usize, 6), (try parseTargets(a, "all")).len);
+    const two = try parseTargets(a, "linux-x64, darwin-arm64,linux-x64");
+    try std.testing.expectEqual(@as(usize, 2), two.len);
+    try std.testing.expectEqualStrings("darwin-arm64", two[1].name);
+    try std.testing.expectError(error.UnknownTarget, parseTargets(a, "linux-mips"));
+    try std.testing.expectEqualStrings("_zaport.pyd", pythonExtName(.windows));
+    try std.testing.expectEqualStrings("libport.dylib", nativeLibName(.macos));
 }

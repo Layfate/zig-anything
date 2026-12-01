@@ -37,15 +37,16 @@ Adding a language means a `Language` tag in `lang.zig`, a file in `src/adapters/
 <runtime> <recorder> <mode> <source> <function> <cases> <out> <iterations>
 ```
 
-`mode` is `run` (record or replay), `bench` (timed passes) or `cover` (coverage, for `fuzz`). Optional behavior is switched on with environment variables, so the positional protocol never changes:
+`mode` is `run` (record or replay), `bench` (timed passes) or `cover` (coverage, for `fuzz` and `coverage`). Optional behavior is switched on with environment variables, so the positional protocol never changes:
 
 | Variable | Effect |
 | --- | --- |
 | `ZA_EFFECTS=1` | also record the arguments after the call (`"mut"`) and what the function printed (`"out"`) |
 | `ZA_SANDBOX=1`, `ZA_WRITABLE=<dir>` | block file writes outside `<dir>`, subprocesses and network access while user code runs |
+| `ZA_COVER_LINES=<file>` | `cover` mode: also write line coverage of the reached functions to `<file>` |
 
 - `assets/record.mjs` (Node) imports the module (ESM first, then `require` for CommonJS), calls the export once per case (awaiting promises), and writes `{"ok": value}` or `{"err": name, "msg": message}` per line to an output file, never to stdout. The sandbox is Node's permission model (`--permission`, reads allowed, writes only to the unit's scratch directory, no child processes, workers or addons) plus a recorder-level block on network modules.
-- `assets/record.py` loads the file with `importlib`, redirects `sys.stdout` while user code runs, and records return values or exception class names. `PYTHONHASHSEED=0` makes set and dict ordering stable. The sandbox is a `sys.addaudithook` hook that raises on file writes, subprocesses and sockets.
+- `assets/record.py` loads the file with `importlib`, redirects `sys.stdout` while user code runs, and records return values or exception class names. Coroutines are run to completion on one event loop kept for the recording. `PYTHONHASHSEED=0` makes set and dict ordering stable. The sandbox is a `sys.addaudithook` hook that raises on file writes, subprocesses and sockets.
 
 Both sandboxes guard against accidents in code you trust. They are not a security boundary for hostile code.
 
@@ -56,6 +57,10 @@ The recorder runs twice, in parallel. Cases whose outcomes differ between the ru
 ## Fuzzing
 
 `fuzz` runs the recorder in `cover` mode, which reports coverage per case: V8's precise block coverage through an inspector session in Node (each executed block and a bucket of its hit count is a feature), and a `sys.settrace` tracer in Python, both restricted to files under the source file's directory. Starting from every recorded input, `mutate.zig` makes structure-aware mutations of a seeded random sample each round: boundary numbers, character edits that keep UTF-8 valid, element insertion, removal and swaps, and values spliced in from elsewhere in the corpus. Every mutation keeps each argument's arity and JSON shape, so the original keeps accepting it. Inputs that reach a coverage feature no earlier input reached are kept in `inputs.fuzz.jsonl`, which the next `record` picks up. Fuzzing only finds inputs; whether they are correct is still decided by recording the original and comparing the port.
+
+## Coverage
+
+`coverage` runs the recorded cases through the recorder in `cover` mode with `ZA_COVER_LINES=<file>`, which also writes line coverage, accumulated over all cases, of the functions the cases reached. Python takes the code objects the tracer entered, their statement lines from `dis.findlinestarts` (without the `def` line) and the lines that ran. Node maps V8's block ranges to lines: a line belongs to the innermost range (function or block) containing all of its text, it can run when the innermost function containing it ran, and it ran when its range's count is above zero. Blank lines, comments and lone closing brackets are skipped. Large recordings are split across processes and merged. The result goes to `.za/coverage.json` for `status`, and `gate --min-coverage` measures it afresh.
 
 ## The harness
 
@@ -100,16 +105,19 @@ Each function gets a readiness: `blocked` (async or variadic, so not a function 
 
 - **Node, native addon.** `src/bridge_node.zig` exports `napi_register_module_v1` from `napi.Addon(port.f)` and is compiled with `zig build-lib -dynamic` into `bridge/port.node`. The addon needs no Node headers or import library: when it loads, it resolves the ~30 Node-API functions it uses from the host process (`GetProcAddress` on the executable on Windows, `dlsym(RTLD_DEFAULT)` elsewhere), and loading fails cleanly if any is missing. Arguments are converted from JS values straight to the port's parameter types at compile time, and results straight back, with no JSON. A TypedArray whose element type matches a numeric slice parameter (`Float64Array` for `[]const f64`, `Int32Array` for `[]i32`, …) is borrowed in place when its memory is aligned, so large numeric inputs are not copied. The port sees that memory for the duration of the call only. Plain arrays passed to mutable slice parameters are copied in and copied back after the call, so in-place changes behave as they would in JavaScript. Per-thread arenas are kept between calls.
 - **Node, WebAssembly.** `src/bridge.zig` exports `za_alloc`, `za_free`, `za_call` and `za_call_batch` through `rt.Bridge`, compiled for `wasm32-freestanding`. Calls cross as JSON. It is the fallback when the native addon is missing or fails to load, and can be forced with `ZIG_ANYTHING_BRIDGE=wasm`.
-- **Python.** The same `src/bridge.zig` compiled as a shared library, loaded with `ctypes`; calls cross as JSON. Mutated list arguments are copied back.
+- **Python, native extension.** `src/bridge_py.zig` exports `PyInit__zaport` from `cpython.Module(port.f)` and is compiled into `bridge/_zaport.pyd` (Windows) or `bridge/_zaport.so`. Like the addon, it needs no headers or import library: it resolves the C API functions, type objects and singletons it uses when it loads, from the Python DLL that called `PyInit` on Windows (found from the return address) and with `dlsym(RTLD_DEFAULT)` elsewhere. It uses only functions every CPython 3.8+ exports, `METH_FASTCALL` entry points, a statically defined `PyModuleDef` and the default build's object header, so one build serves every CPython version. `str` arguments are read through `PyUnicode_AsUTF8AndSize` without copying. A one-dimensional C-contiguous buffer (`PyObject_GetBuffer`) whose format and item size match a numeric slice parameter is borrowed, and released after the call. Other sequences are read element by element, and lists passed to mutable slices are written back. The port's errors are raised as the builtin exception of the same name, or `ZigPortError`.
+- **Python, ctypes.** The same `src/bridge.zig` compiled as a shared library, loaded with `ctypes`; calls cross as JSON. Mutated list arguments are copied back. It is the fallback when the extension is missing or cannot load (free-threaded CPython, PyPy), and can be forced with `ZIG_ANYTHING_BRIDGE=ctypes`.
 
-`index.mjs` picks the backend once when it loads and exports `backend` (`"native"` or `"wasm"`). After building, every recorded case is replayed through the binding with the normal recorder, through every backend the binding can pick.
+`index.cjs` (wrapped as an ES module by `index.mjs`, so CommonJS can `require()` it; WebAssembly is compiled synchronously, with no top-level await) and `port.py` pick the backend once when they load and export `backend`. They look for a build in `bridge/<platform>/` first (named like Node's `${process.platform}-${process.arch}`), then in `bridge/`. `bridge --targets` fills the platform directories by cross-compiling the native artifacts with `-target` (Linux targets glibc 2.17). After building, every recorded case is replayed through the binding with the normal recorder, through every backend the binding can pick. Each replay forces its backend with `ZIG_ANYTHING_BRIDGE`, and a forced `native` fails instead of falling back, so a native module that does not load cannot pass as verified.
 
 ## Integration and rollback
 
 `integrate` builds and verifies the bridge, then rewrites the source file:
 
-- **ES modules and TypeScript:** an `import { f } from '<bridge>/index.mjs'` line is added at the top (after a shebang). The original declaration is renamed `f__original` and loses its `export`, and `export { f }` (or `export default f`) re-exports the imported binding. Imports are hoisted, so callers inside the file see the port too. CommonJS files are refused because the bridge is an ES module.
-- **Python:** a small loader is inserted above the function (and its decorators), the `def` is renamed `f__original`, and `f = _za_load_f()` is placed right after the original's body, so module-level code below it sees the port.
+- **ES modules and TypeScript:** an `import { f } from '<bridge>/index.mjs'` line is added at the top (after a shebang). The original declaration is renamed `f__original` and loses its `export`, and `export { f }` (or `export default f`) re-exports the imported binding. Imports are hoisted, so callers inside the file see the port too.
+- **CommonJS:** `const { f } = require('<bridge>/index.cjs')` goes at the top, after a shebang and a leading `'use strict'` directive (which must stay the first statement). The declaration is renamed `f__original`; `module.exports = { f }` and other references now reach the port. An `exports.f = <definition>` line becomes `exports.f = f; const f__original = <definition>`.
+- **Async originals** (JS/TS): the binding is imported as `f__zig` and `f` is declared as `async function f(...args) { return f__zig(...args); }` (parameters typed with `Parameters<typeof f__zig>` in TypeScript). A function declaration is hoisted like the original, and callers still get a promise, and a rejection instead of a synchronous throw.
+- **Python:** a small loader is inserted above the function (and its decorators), the `def` is renamed `f__original`, and `f = _za_load_f()` is placed right after the original's body, so module-level code below it sees the port. For `async def`, the loaded function is kept as `_za_f_port` and `f` becomes an `async def` that returns its result.
 
 The original bytes are saved in `<unit>/integration/` with their SHA-256 and the SHA-256 of the rewritten file. Then every recorded case is replayed through the rewritten source file, and the project's own tests run when a command is given after `--`. If either fails, the original file is restored and the backup removed. `integrate --rollback` restores the original later, and refuses when the file changed after integrating (that would discard edits) unless `--force`.
 

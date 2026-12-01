@@ -13,12 +13,14 @@ const diff = @import("diff.zig");
 const bench = @import("bench.zig");
 const program = @import("program.zig");
 const integrate = @import("integrate.zig");
+const coverage = @import("coverage.zig");
 const Io = std.Io;
 
 pub const gate_flags = [_]cli.Flag{
     .{ .name = "bench", .help = "also require the port to be at least as fast as the original" },
     .{ .name = "tolerance", .value = "X", .help = "float tolerance for the diff check" },
     .{ .name = "strict-errors", .help = "error names must match exactly" },
+    .{ .name = "min-coverage", .value = "PCT", .help = "also require the cases to execute this percentage of the original's reached lines" },
     .{ .name = "json", .help = "machine-readable result" },
 };
 
@@ -101,6 +103,20 @@ pub fn runGate(c: *cli.Ctx, args: cli.Parsed) !u8 {
         }, json_out);
     } else add(c, &checks, .{ .name = "behavior", .state = .skip, .detail = "needs a build and recorded cases" }, json_out);
 
+    const min_coverage = try cli.parseFloat(c, args, "min-coverage", u.cfg.config.min_coverage);
+    if (min_coverage > 0 and !u.isCli()) {
+        if (stable > 0) {
+            const s = try coverage.measure(c, u, try cli.jobCount(c, args, u.cfg.config.jobs));
+            const pct = s.percent();
+            const ok = pct + 1e-9 >= min_coverage;
+            add(c, &checks, .{
+                .name = "coverage",
+                .state = if (ok) .pass else .fail,
+                .detail = std.fmt.allocPrint(c.arena, "{d:.1}% of reached lines (minimum {d:.1}%){s}", .{ pct, min_coverage, if (ok) "" else "; `zig-anything coverage` lists the rest" }) catch "",
+            }, json_out);
+        } else add(c, &checks, .{ .name = "coverage", .state = .skip, .detail = "needs recorded cases" }, json_out);
+    }
+
     if (args.has("bench")) {
         if (diff_ok) {
             const r = if (u.isCli()) try program.measure(c, u, 3, true, true) else try bench.measure(c, u, 3, 200, true, true);
@@ -146,6 +162,8 @@ pub const UnitStatus = struct {
     matched: ?usize = null,
     compared: ?usize = null,
     speedup: ?f64 = null,
+    /// Line coverage of the original by the recorded cases, when measured.
+    coverage: ?f64 = null,
     /// The port is wired into the original source (`integrate`).
     integrated: bool = false,
 };
@@ -168,6 +186,7 @@ pub fn inspect(c: *cli.Ctx, dir: []const u8) ?UnitStatus {
     const m = json.parseFromSliceLeaky(unit_mod.Manifest, a, text, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch return null;
     var s: UnitStatus = .{ .name = m.name, .dir = c.rel(dir), .language = if (m.kind == .cli) "cli" else @tagName(m.lang_()), .cases = 0, .state = "" };
     s.integrated = integrate.isIntegrated(c, dir);
+    s.coverage = coverage.lastPercent(c, dir);
     const port_path = std.fs.path.join(a, &.{ dir, "src", if (m.kind == .cli) "main.zig" else "port.zig" }) catch return null;
     const cases_path = std.fs.path.join(a, &.{ dir, unit_mod.cases_name }) catch return null;
     const diff_path = std.fs.path.join(a, &.{ dir, unit_mod.work_dir, "last-diff.json" }) catch return null;
@@ -265,7 +284,7 @@ pub fn runStatus(c: *cli.Ctx, args: cli.Parsed) !u8 {
         c.hint("create one with `zig-anything init <source-file> <function>`", .{});
         return 0;
     }
-    c.print("{s}{s: <24} {s: <11} {s: >6}  {s: <11} {s: <12} {s}{s}\n", .{ c.s(.bold), "UNIT", "LANGUAGE", "CASES", "STATE", "LAST DIFF", "SPEEDUP", c.s(.reset) });
+    c.print("{s}{s: <24} {s: <11} {s: >6}  {s: <11} {s: <12} {s: <9} {s}{s}\n", .{ c.s(.bold), "UNIT", "LANGUAGE", "CASES", "STATE", "LAST DIFF", "COVERAGE", "SPEEDUP", c.s(.reset) });
     var passing: usize = 0;
     for (list.items) |s| {
         if (std.mem.eql(u8, s.state, "passing")) passing += 1;
@@ -273,8 +292,10 @@ pub fn runStatus(c: *cli.Ctx, args: cli.Parsed) !u8 {
         var sb: [32]u8 = undefined;
         const d = if (s.matched != null and s.compared != null) std.fmt.bufPrint(&db, "{d}/{d}", .{ s.matched.?, s.compared.? }) catch "-" else "-";
         const sp = if (s.speedup) |x| std.fmt.bufPrint(&sb, "{d:.1}x", .{x}) catch "-" else "-";
+        var cb: [32]u8 = undefined;
+        const cov = if (s.coverage) |x| std.fmt.bufPrint(&cb, "{d:.1}%", .{x}) catch "-" else "-";
         const color = if (std.mem.eql(u8, s.state, "passing")) c.s(.green) else if (std.mem.eql(u8, s.state, "failing")) c.s(.red) else c.s(.yellow);
-        c.print("{s: <24} {s: <11} {d: >6}  {s}{s: <11}{s} {s: <12} {s: <8}{s}\n", .{ s.dir, s.language, s.cases, color, s.state, c.s(.reset), d, sp, if (s.integrated) "  integrated" else "" });
+        c.print("{s: <24} {s: <11} {d: >6}  {s}{s: <11}{s} {s: <12} {s: <9} {s: <8}{s}\n", .{ s.dir, s.language, s.cases, color, s.state, c.s(.reset), d, cov, sp, if (s.integrated) "  integrated" else "" });
     }
     c.print("\n{d}/{d} unit(s) passing\n", .{ passing, list.items.len });
     return 0;

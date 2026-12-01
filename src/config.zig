@@ -40,6 +40,9 @@ pub const Config = struct {
     jobs: u32 = 0,
     /// Skip `zig build` when nothing it reads has changed.
     cache: bool = true,
+    /// `gate` also requires the recorded cases to execute at least this
+    /// percentage of the original's reached lines (0 = no requirement).
+    min_coverage: f64 = 0,
     /// Extra environment variables for the original, e.g. {"TZ": "UTC"}.
     env: std.json.ArrayHashMap([]const u8) = .{},
 };

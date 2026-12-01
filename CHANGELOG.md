@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
+### Added
+
+- **Native CPython bridge.** For Python units, `bridge` now also builds `_zaport.pyd` / `_zaport.so`, a CPython extension module that converts arguments directly to the port's types and back (no JSON). `str` arguments are read in place, and objects with the buffer protocol (`array.array`, numpy arrays, `memoryview`) whose element type matches a numeric slice parameter are passed without copying. A mutable slice parameter writes straight into the caller's buffer. Like the Node addon, it needs no Python headers or build tools, and works with every CPython from 3.8 on. `port.py` falls back to the `ctypes` library when it cannot load (free-threaded builds, other Python implementations), `ZIG_ANYTHING_BRIDGE=ctypes` forces the fallback, and `backend` says which is in use. Both backends are verified against every recorded case. Calling `levenshtein` from Python now costs 0.42 µs instead of 6.7 µs (48.2 µs for the original; `python bench/e2e.py`).
+- **`bridge --targets`** cross-compiles the native artifacts for other platforms (`all`, or a list like `linux-x64,darwin-arm64`) into `bridge/<platform>/`, where `index.cjs` and `port.py` look first. Linux builds target glibc 2.17. Only the current machine's build can be verified.
+- **`coverage <unit>`**: line coverage of the original by the recorded cases, in the functions the cases reach, with the lines no case executes. `--min PCT` fails below a percentage, `--json` for agents. `gate --min-coverage PCT` (or `"min_coverage"` in `zig-anything.json`) makes coverage part of done, and `status` shows the last result. MCP: `zig_anything_coverage`, plus `targets` for `bridge` and `min_coverage` for `gate`.
+- **`integrate` rewrites CommonJS modules.** The function's name is bound with `require()` of the new CommonJS binding (placed after a leading `'use strict'`), and `exports.f = …` definitions are handled too.
+- **`integrate` keeps async functions async.** An `async function` (JavaScript, TypeScript) or `async def` (Python) is bound to an async wrapper around the port, so callers still get a promise or a coroutine.
+- The Python recorder awaits coroutines, so async Python functions can be recorded, benchmarked and verified like async JavaScript ones.
+
+### Changed
+
+- The JavaScript binding is now `bridge/index.cjs`, loadable with `require()`; `bridge/index.mjs` is its ES module entry (same exports). WebAssembly is compiled synchronously, so neither file uses top-level await. TypeScript declarations are also written as `index.d.cts`.
+- The binding's internal names are prefixed (`zaCall`, `zaEncode`, …), so a ported function may be named `call`, `encode` or `join`.
+- Bridge verification forces each backend with `ZIG_ANYTHING_BRIDGE` (`native`, `wasm` or `ctypes`), and a forced `native` fails loudly instead of falling back, so a native module that does not load can no longer pass as verified.
+- Through the `ctypes` binding, arguments of the wrong type now raise `TypeError` (as the native backends do) instead of `ZigPortError`.
+- `--no-native` now also applies to Python (only the `ctypes` library is built).
+
 ## [0.2.0] - 2026-11-27
 
 ### Added

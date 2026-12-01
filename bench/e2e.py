@@ -115,10 +115,10 @@ def bridge_costs(exe, work, label):
         else:
             script = [sys.executable, os.path.join(ROOT, "bench", "bridge_call.py")]
             binding = os.path.join(unit_dir, "bridge", "port.py")
-            variants = [("original", source, {}), ("bridge", binding, {})]
+            variants = [("original", source, {}), ("bridge", binding, {}), ("bridge", binding, {"ZIG_ANYTHING_BRIDGE": "ctypes"})]
         for kind, target, extra in variants:
-            if extra and out and out[-1]["what"] == "bridge (wasm)":
-                continue  # a build without the native addon already used WebAssembly
+            if extra and out and out[-1]["what"] == f"bridge ({extra['ZIG_ANYTHING_BRIDGE']})":
+                continue  # a build without the native module already used the portable backend
             env = dict(os.environ, **extra)
             samples = []
             backend = None

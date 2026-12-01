@@ -16,6 +16,7 @@ const bridge_cmd = @import("cmd/bridge.zig");
 const program_cmd = @import("cmd/program.zig");
 const profile_cmd = @import("cmd/profile.zig");
 const fuzz_cmd = @import("cmd/fuzz.zig");
+const coverage_cmd = @import("cmd/coverage.zig");
 const plan_cmd = @import("cmd/plan.zig");
 const integrate_cmd = @import("cmd/integrate.zig");
 const agent_cmd = @import("cmd/agent.zig");
@@ -45,10 +46,11 @@ const commands = [_]Command{
     .{ .name = "init-cli", .usage = "init-cli <name> -- <command...>", .summary = "create a program unit for a whole command-line program", .flags = &program_cmd.init_flags, .run = program_cmd.runInit },
     .{ .name = "record", .usage = "record <unit>", .summary = "run the original on edge cases and save its behavior", .flags = &record_cmd.flags, .run = record_cmd.run },
     .{ .name = "fuzz", .usage = "fuzz <unit>", .summary = "find inputs that reach new code in the original (coverage-guided)", .flags = &fuzz_cmd.flags, .run = fuzz_cmd.run },
+    .{ .name = "coverage", .usage = "coverage <unit>", .summary = "show which lines of the original the recorded cases never execute", .flags = &coverage_cmd.flags, .run = coverage_cmd.run },
     .{ .name = "build", .usage = "build <unit>", .summary = "compile the Zig port and harness", .flags = &diff_cmd.build_flags, .run = diff_cmd.runBuild },
     .{ .name = "diff", .usage = "diff <unit>", .summary = "replay every recorded case against the port", .flags = &diff_cmd.diff_flags, .run = diff_cmd.runDiff },
     .{ .name = "bench", .usage = "bench <unit>", .summary = "time original vs port and give a verdict", .flags = &bench_cmd.flags, .run = bench_cmd.run },
-    .{ .name = "bridge", .usage = "bridge <unit>", .summary = "make the port callable from the original code (wasm for Node, native lib for Python)", .flags = &bridge_cmd.flags, .run = bridge_cmd.run },
+    .{ .name = "bridge", .usage = "bridge <unit>", .summary = "make the port callable from the original code (native module + portable fallback)", .flags = &bridge_cmd.flags, .run = bridge_cmd.run },
     .{ .name = "integrate", .usage = "integrate <unit> [-- test command]", .summary = "wire the port into the original source, verified, with automatic rollback", .flags = &integrate_cmd.flags, .run = integrate_cmd.run },
     .{ .name = "gate", .usage = "gate <unit>", .summary = "check that a port is done (exit 0) or not (exit 1)", .flags = &gate_cmd.gate_flags, .run = gate_cmd.runGate },
     .{ .name = "status", .usage = "status [dir]", .summary = "overview of every unit", .flags = &gate_cmd.status_flags, .run = gate_cmd.runStatus },
@@ -115,7 +117,8 @@ fn printConfigHelp(c: *cli.Ctx) void {
         \\    "seed": 1,                      seed for reproducible recordings
         \\    "max_cases": 2000,              cap on generated cases
         \\    "timeout": 300,                 seconds before a child process is stopped
-        \\    "tolerance": 0                  float tolerance for diff (0 = exact)
+        \\    "tolerance": 0,                 float tolerance for diff (0 = exact)
+        \\    "min_coverage": 0               gate: minimum line coverage in percent (0 = off)
         \\  }}
         \\
         \\environment overrides: ZIG_ANYTHING_NODE, ZIG_ANYTHING_PYTHON, ZIG, NO_COLOR

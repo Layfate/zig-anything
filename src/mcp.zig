@@ -79,6 +79,11 @@ const tools = [_]Tool{
         .{ .prop = "rounds", .flag = "--rounds", .kind = .number, .help = "Mutation rounds (default 20)" },
         .{ .prop = "sandbox", .flag = "--sandbox", .kind = .boolean, .help = "Block file writes, subprocesses and network" },
     } },
+    .{ .name = "zig_anything_coverage", .command = "coverage", .description = "Line coverage of the original by the recorded cases, in the code they reach; lists lines no case executes.", .args = &.{
+        unit_arg,
+        .{ .prop = "limit", .flag = "--limit", .kind = .number, .default = "10", .help = "Uncovered lines to show (default 10, 0 = all)" },
+        .{ .prop = "min", .flag = "--min", .kind = .number, .help = "Fail below this percentage" },
+    } },
     .{ .name = "zig_anything_build", .command = "build", .description = "Compile the unit's port and harness.", .args = &.{
         unit_arg,
         .{ .prop = "optimize", .flag = "--optimize", .help = "debug, safe, fast or small" },
@@ -94,9 +99,10 @@ const tools = [_]Tool{
         unit_arg,
         .{ .prop = "runs", .flag = "--runs", .kind = .number, .help = "Measured runs per side" },
     } },
-    .{ .name = "zig_anything_bridge", .command = "bridge", .description = "Make a finished port callable from the original code (native Node addon + WebAssembly, or a native library for Python) and replay every case through it.", .args = &.{
+    .{ .name = "zig_anything_bridge", .command = "bridge", .description = "Make a finished port callable from the original code (native Node addon or CPython extension, plus a portable fallback) and replay every case through it.", .args = &.{
         unit_arg,
-        .{ .prop = "no_native", .flag = "--no-native", .kind = .boolean, .help = "JS/TS: WebAssembly only" },
+        .{ .prop = "no_native", .flag = "--no-native", .kind = .boolean, .help = "Portable binding only (WebAssembly or ctypes)" },
+        .{ .prop = "targets", .flag = "--targets", .help = "Also cross-compile: all, or e.g. \"linux-x64,darwin-arm64\"" },
     } },
     .{ .name = "zig_anything_integrate", .command = "integrate", .description = "Rewrite the original source to call the port; verified by replaying every case (and optional tests), rolled back automatically on failure.", .args = &.{
         unit_arg,
@@ -108,8 +114,9 @@ const tools = [_]Tool{
     .{ .name = "zig_anything_gate", .command = "gate", .description = "Definition of done: port written, cases recorded, builds, tests pass, every case matches.", .args = &.{
         unit_arg,
         .{ .prop = "bench", .flag = "--bench", .kind = .boolean, .help = "Also require the port to be at least as fast" },
+        .{ .prop = "min_coverage", .flag = "--min-coverage", .kind = .number, .help = "Also require this line coverage (percent)" },
     } },
-    .{ .name = "zig_anything_status", .command = "status", .description = "Every unit with its state, cases, last diff, speedup and integration.", .args = &.{
+    .{ .name = "zig_anything_status", .command = "status", .description = "Every unit with its state, cases, last diff, coverage, speedup and integration.", .args = &.{
         .{ .prop = "path", .help = "Directory (default: units directory)" },
     } },
 };
@@ -328,7 +335,7 @@ pub fn serve(c: *cli.Ctx, version: []const u8) !u8 {
             try jsonx.writeString(w, proto);
             try w.writeAll(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"zig-anything\",\"version\":");
             try jsonx.writeString(w, version);
-            try w.writeAll("},\"instructions\":\"Port JS/TS/Python functions to Zig one at a time, in the order plan gives: init, record (fuzz to find more inputs), write src/port.zig, diff until every case matches, gate, then bridge and integrate. Results are compact; pass verbose: true for full output.\"}}\n");
+            try w.writeAll("},\"instructions\":\"Port JS/TS/Python functions to Zig one at a time, in the order plan gives: init, record (coverage shows unexercised lines; fuzz finds more inputs), write src/port.zig, diff until every case matches, gate, then bridge and integrate. Results are compact; pass verbose: true for full output.\"}}\n");
             try w.flush();
         } else if (std.mem.eql(u8, method, "ping")) {
             try writeResponseStart(w, req_id);

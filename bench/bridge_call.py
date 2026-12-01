@@ -5,7 +5,8 @@
 Calls the bridged function on every recorded case that returned a value
 (cases that threw are excluded, as in `zig-anything bench`), first once
 untimed, then in timed passes until target_ms has elapsed. Prints JSON:
-{"backend": "ctypes", "ns_per_call": ..., "calls": ...}.
+{"backend": "native" | "ctypes", "ns_per_call": ..., "calls": ...}.
+Set ZIG_ANYTHING_BRIDGE=ctypes to measure the ctypes backend.
 """
 import importlib.util
 import json
@@ -54,7 +55,7 @@ def main():
             fn(*args)
         n += len(calls)
         elapsed = time.perf_counter_ns() - t0
-    print(json.dumps({"backend": "ctypes", "ns_per_call": elapsed / n, "calls": n}))
+    print(json.dumps({"backend": getattr(mod, "backend", "ctypes"), "ns_per_call": elapsed / n, "calls": n}))
 
 
 if __name__ == "__main__":

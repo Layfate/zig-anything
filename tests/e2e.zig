@@ -243,9 +243,22 @@ fn advanced(c: *Ctx) !void {
     r = try cli(c, c.work, &.{ "gate", "scale_in_place" });
     expect(c, "python: gate passes with mutation compared", r, 0, "PASSED");
     r = try cli(c, c.work, &.{ "bridge", "scale_in_place" });
-    expect(c, "python: bridge verifies mutation", r, 0, "recorded cases match through the bridge");
-    r = try runTool(c, c.work, &.{ python_exe, "py/bridge_check.py" });
-    expect(c, "python bridge: mutation reaches lists and floats stay floats", r, 0, "{\"n\": 3, \"xs\": [2.0, 4.0, 6.0], \"ys\": [15.0], \"floats\": true}");
+    expect(c, "python: bridge verifies mutation through the native extension", r, 0, "recorded cases match through the bridge (native extension)");
+    check(c, "python: bridge also verifies the ctypes fallback", r.code == 0 and std.mem.indexOf(u8, r.out, "(ctypes)") != null, r);
+    r = try runTool(c, c.work, &.{ python_exe, "py/bridge_check.py", "native" });
+    expect(c, "python native bridge: mutation reaches lists and buffers; floats stay floats; bad arguments raise TypeError", r, 0, "{\"backend\": \"native\", \"n\": 3, \"xs\": [2.0, 4.0, 6.0], \"ys\": [15.0], \"floats\": true, \"buffer\": [2.0, 4.0, 6.0], \"badArg\": \"TypeError\"}");
+    r = try runTool(c, c.work, &.{ python_exe, "py/bridge_check.py", "ctypes" });
+    expect(c, "python ctypes bridge: mutation reaches lists; bad arguments raise TypeError", r, 0, "{\"backend\": \"ctypes\", \"n\": 3, \"xs\": [2.0, 4.0, 6.0], \"ys\": [15.0], \"floats\": true, \"buffer\": null, \"badArg\": \"TypeError\"}");
+    r = try cli(c, c.work, &.{ "bridge", "scale_in_place", "--targets", "linux-x64,darwin-arm64,win32-x64" });
+    const cross_dir = if (builtin.os.tag == .windows) "darwin-arm64" else "win32-x64";
+    const cross_ext = if (builtin.os.tag == .windows) "_zaport.so" else "_zaport.pyd";
+    check(c, "bridge --targets cross-compiles the native extension", r.code == 0 and
+        (Io.Dir.cwd().access(c.io, join(c, &.{ c.work, "zig-port", "scale_in_place", "bridge", cross_dir, cross_ext }), .{}) catch null) != null, r);
+    r = try cli(c, c.work, &.{ "bridge", "scale_in_place", "--targets", "linux-mips" });
+    expect(c, "bridge --targets rejects an unknown platform", r, 3, "unknown platform");
+    r = try cli(c, c.work, &.{ "bridge", "scale_in_place", "--no-native" });
+    check(c, "python: bridge --no-native builds only the ctypes library", r.code == 0 and std.mem.indexOf(u8, r.out, "(native extension)") == null and
+        (Io.Dir.cwd().access(c.io, join(c, &.{ c.work, "zig-port", "scale_in_place", "bridge", if (builtin.os.tag == .windows) "_zaport.pyd" else "_zaport.so" }), .{}) catch null) == null, r);
 
     std.debug.print("sandbox\n", .{});
     const js_dir = join(c, &.{ c.work, "js" });
@@ -334,6 +347,67 @@ fn advanced(c: *Ctx) !void {
     r = try cli(c, c.work, &.{ "integrate", "--rollback", "digit_sum", "--force" });
     const py_after = try Io.Dir.cwd().readFileAlloc(c.io, mathutil, c.a, .unlimited);
     check(c, "rollback --force restores the original", r.code == 0 and std.mem.eql(u8, py_original, py_after), r);
+
+    // CommonJS: the source requires the CommonJS binding.
+    const legacy = join(c, &.{ c.work, "js", "legacy.cjs" });
+    const cjs_original = try Io.Dir.cwd().readFileAlloc(c.io, legacy, c.a, .unlimited);
+    _ = try cli(c, c.work, &.{ "init", "js/legacy.cjs", "double" });
+    r = try cli(c, c.work, &.{ "record", "double" });
+    expect(c, "commonjs: record", r, 0, "recorded");
+    try copyFile(c, join(c, &.{ c.work, "solutions", "double.zig" }), join(c, &.{ c.work, "zig-port", "double", "src", "port.zig" }));
+    r = try cli(c, c.work, &.{ "integrate", "double", "--", "node", "-e", "const m = require('./js/legacy.cjs'); process.exit(m.quadruple(3) === 12 ? 0 : 1)" });
+    expect(c, "commonjs: integrate rewires a CommonJS module and verifies it", r, 0, "integrated double");
+    const cjs_after = try Io.Dir.cwd().readFileAlloc(c.io, legacy, c.a, .unlimited);
+    check(c, "commonjs: the binding is required after 'use strict'", std.mem.indexOf(u8, cjs_after, "'use strict';\nconst { double } = require('../zig-port/double/bridge/index.cjs');") != null, r);
+    r = try cli(c, c.work, &.{ "integrate", "--rollback", "double" });
+    const cjs_restored = try Io.Dir.cwd().readFileAlloc(c.io, legacy, c.a, .unlimited);
+    check(c, "commonjs: rollback restores the original", r.code == 0 and std.mem.eql(u8, cjs_original, cjs_restored), r);
+
+    // Async originals stay async: callers still get a promise / coroutine.
+    _ = try cli(c, c.work, &.{ "init", "js/asyncutil.mjs", "triple" });
+    r = try cli(c, c.work, &.{ "record", "triple" });
+    expect(c, "async (node): record awaits the original", r, 0, "returned  83  (number 83)");
+    try copyFile(c, join(c, &.{ c.work, "solutions", "triple.zig" }), join(c, &.{ c.work, "zig-port", "triple", "src", "port.zig" }));
+    r = try cli(c, c.work, &.{ "integrate", "triple", "--", "node", "-e", "import('./js/asyncutil.mjs').then(async (m) => { const p = m.triple(2); process.exit(p instanceof Promise && (await p) === 6 ? 0 : 1); })" });
+    expect(c, "async (node): integrate binds an async wrapper", r, 0, "integrated triple");
+    r = try cli(c, c.work, &.{ "integrate", "--rollback", "triple" });
+    expect(c, "async (node): rollback", r, 0, "rolled back");
+    _ = try cli(c, c.work, &.{ "init", "py/asyncutil.py", "triple", "--out", "zig-port/triple_py" });
+    r = try cli(c, c.work, &.{ "record", "zig-port/triple_py" });
+    expect(c, "async (python): record awaits the original", r, 0, "returned  83  (number 83)");
+    try copyFile(c, join(c, &.{ c.work, "solutions", "triple.zig" }), join(c, &.{ c.work, "zig-port", "triple_py", "src", "port.zig" }));
+    r = try cli(c, c.work, &.{ "integrate", "zig-port/triple_py", "--", python_exe, "-c", "import asyncio, sys; sys.path.insert(0, 'py'); import asyncutil; c = asyncutil.triple(2); sys.exit(0 if asyncio.iscoroutine(c) and asyncio.run(c) == 6 else 1)" });
+    expect(c, "async (python): integrate binds an async wrapper", r, 0, "integrated triple");
+    r = try cli(c, c.work, &.{ "integrate", "--rollback", "zig-port/triple_py" });
+    expect(c, "async (python): rollback", r, 0, "rolled back");
+}
+
+/// `coverage` and `gate --min-coverage` on a branch only one input reaches.
+fn coverageChecks(c: *Ctx) !void {
+    std.debug.print("coverage\n", .{});
+    const Spec = struct { label: []const u8, source: []const u8, unit: []const u8, line: []const u8 };
+    const specs = [_]Spec{
+        .{ .label = "node", .source = "js/branchy.mjs", .unit = "zig-port/classify_js", .line = "return 'magic';" },
+        .{ .label = "python", .source = "py/branchy.py", .unit = "zig-port/classify_py", .line = "return \"magic\"" },
+    };
+    for (specs) |s| {
+        const inputs = join(c, &.{ c.work, s.unit, "inputs.jsonl" });
+        var r = try cli(c, c.work, &.{ "init", s.source, "classify", "--out", s.unit });
+        try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = inputs, .data = "[1]\n[-3]\n" });
+        r = try cli(c, c.work, &.{ "record", s.unit, "--no-generate" });
+        r = try cli(c, c.work, &.{ "coverage", s.unit });
+        check(c, try std.fmt.allocPrint(c.a, "coverage ({s}) lists the line no case executes", .{s.label}), r.code == 0 and std.mem.indexOf(u8, r.out, "never executed by a recorded case") != null and std.mem.indexOf(u8, r.out, s.line) != null, r);
+        r = try cli(c, c.work, &.{ "coverage", s.unit, "--min", "90" });
+        expect(c, try std.fmt.allocPrint(c.a, "coverage --min ({s}) fails below the minimum", .{s.label}), r, 1, "below the required 90.0%");
+        r = try cli(c, c.work, &.{ "gate", s.unit, "--min-coverage", "90" });
+        check(c, try std.fmt.allocPrint(c.a, "gate --min-coverage ({s}) reports the coverage check", .{s.label}), r.code == 1 and std.mem.indexOf(u8, r.out, "of reached lines (minimum 90.0%)") != null, r);
+        try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = inputs, .data = "[1]\n[-3]\n[4242]\n" });
+        r = try cli(c, c.work, &.{ "record", s.unit, "--no-generate" });
+        r = try cli(c, c.work, &.{ "coverage", s.unit, "--json" });
+        check(c, try std.fmt.allocPrint(c.a, "coverage ({s}) reaches 100% once an input takes the branch", .{s.label}), r.code == 0 and std.mem.indexOf(u8, r.out, "\"percent\":100.0") != null, r);
+    }
+    const r = try cli(c, c.work, &.{"status"});
+    check(c, "status shows the last coverage", std.mem.indexOf(u8, r.out, "COVERAGE") != null and std.mem.indexOf(u8, r.out, "100.0%") != null, r);
 }
 
 fn regressions(c: *Ctx) !void {
@@ -479,7 +553,7 @@ fn mcp(c: *Ctx) !void {
     }
     check(c, "every response is JSON", all_valid, .{ .code = 0, .out = out });
     check(c, "initialize answered", ids[1], .{ .code = 0, .out = out });
-    check(c, "tools/list returns 14 tools", tool_count == 14, .{ .code = 0, .out = out });
+    check(c, "tools/list returns 15 tools", tool_count == 15, .{ .code = 0, .out = out });
     check(c, "tools/call runs a command", status_ok, .{ .code = 0, .out = out });
     check(c, "missing tool arguments are tool errors", diff_is_error, .{ .code = 0, .out = out });
     check(c, "unknown methods are rejected", method_not_found, .{ .code = 0, .out = out });
@@ -566,6 +640,7 @@ pub fn main(init: std.process.Init) !u8 {
     try workflow(&c, .{ .label = "python: digit_sum", .source = "py/mathutil.py", .function = "digit_sum", .solution = "digit_sum.zig" });
     try programWorkflow(&c);
     try advanced(&c);
+    try coverageChecks(&c);
     try regressions(&c);
     try mcp(&c);
     try examples(&c, examples_dir);

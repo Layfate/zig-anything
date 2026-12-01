@@ -7,10 +7,12 @@
 //                      blocked by Node's permission model, which zig-anything
 //                      enables on the command line)
 //   ZA_COVER_ROOT=dir  `cover` mode: only count coverage in files under dir
+//   ZA_COVER_LINES=f   `cover` mode: also write line coverage of the reached
+//                      functions to f: {"files": {path: {"lines", "hit"}}}
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const [, , mode, src, fnName, casesPath, outPath, itersArg] = process.argv;
 const effects = process.env.ZA_EFFECTS === '1';
@@ -201,7 +203,7 @@ function coverageSession() {
     for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
     return h >>> 0;
   };
-  return () => {
+  const take = (absorb = true) => {
     const { result } = post('Profiler.takePreciseCoverage');
     const features = new Set();
     for (const script of result) {
@@ -211,9 +213,86 @@ function coverageSession() {
           if (r.count > 0) features.add(hash(`${script.url}:${r.startOffset}:${r.endOffset}:${bucket(r.count)}`));
         }
       }
+      if (lineFiles && absorb) absorbLines(script);
     }
     return Array.from(features).sort((a, b) => a - b);
   };
+  take.lines = () => {
+    const files = {};
+    for (const f of lineFiles?.values() ?? []) {
+      if (!f || f.lines.size === 0) continue;
+      const lines = Array.from(f.lines).sort((a, b) => a - b);
+      files[f.path] = { lines, hit: lines.filter((l) => f.hit.has(l)) };
+    }
+    return { files };
+  };
+  return take;
+}
+
+// Line coverage across all cases, for ZA_COVER_LINES: in every function the
+// cases reached, which lines of code can run and which did. A line belongs to
+// the innermost range (function or block) that contains all of its text.
+const lineFiles = process.env.ZA_COVER_LINES ? new Map() : null;
+
+function lineInfo(url) {
+  const known = lineFiles.get(url);
+  if (known !== undefined) return known;
+  let info = null;
+  try {
+    const text = readFileSync(new URL(url), 'utf8');
+    const starts = [];
+    const ends = [];
+    const code = [];
+    let at = 0;
+    for (const line of text.split('\n')) {
+      const lead = line.length - line.trimStart().length;
+      const body = line.trim();
+      starts.push(at + lead);
+      ends.push(at + lead + body.length);
+      // Blank lines, comments and lone closing brackets are not code.
+      code.push(body !== '' && !/^(\/\/|\/\*|\*)/.test(body) && !/^[\])};,]+$/.test(body));
+      at += line.length + 1;
+    }
+    info = { path: fileURLToPath(url), starts, ends, code, lines: new Set(), hit: new Set() };
+  } catch {}
+  lineFiles.set(url, info);
+  return info;
+}
+
+function lineAt(info, offset) {
+  let lo = 0;
+  let hi = info.starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (info.starts[mid] <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function absorbLines(script) {
+  if (!script.functions.some((fn) => fn.ranges.length && fn.ranges[0].count > 0)) return;
+  const info = lineInfo(script.url);
+  if (!info) return;
+  const ranges = [];
+  for (const fn of script.functions) fn.ranges.forEach((r, i) => ranges.push({ ...r, fn: i === 0 }));
+  ranges.sort((a, b) => a.startOffset - b.startOffset || b.endOffset - a.endOffset);
+  const count = new Map();
+  const owner = new Map(); // count of the innermost function containing the line
+  for (const r of ranges) {
+    const first = lineAt(info, r.startOffset);
+    const last = lineAt(info, Math.max(r.startOffset, r.endOffset - 1));
+    for (let l = first; l <= last; l++) {
+      if (r.startOffset > info.starts[l] || r.endOffset < info.ends[l]) continue;
+      count.set(l, r.count);
+      if (r.fn) owner.set(l, r.count);
+    }
+  }
+  for (const [l, fnCount] of owner) {
+    if (fnCount === 0 || !info.code[l]) continue;
+    info.lines.add(l + 1);
+    if (count.get(l) > 0) info.hit.add(l + 1);
+  }
 }
 
 // ---------------------------------------------------------------- main
@@ -231,7 +310,7 @@ if (mode === 'run' || mode === 'cover') {
     } catch {}
   }
   const take = mode === 'cover' ? coverageSession() : null;
-  if (take) take(); // discard what loading the module covered
+  if (take) take(false); // discard what loading the module covered
   const out = [];
   for (const args of cases) {
     const rec = await callOnce(args);
@@ -239,6 +318,7 @@ if (mode === 'run' || mode === 'cover') {
     out.push(JSON.stringify(rec));
   }
   writeFileSync(outPath, out.length ? out.join('\n') + '\n' : '');
+  if (take && process.env.ZA_COVER_LINES) writeFileSync(process.env.ZA_COVER_LINES, JSON.stringify(take.lines()) + '\n');
 } else if (mode === 'bench') {
   const iters = Number(itersArg ?? 1);
   let sink = 0;

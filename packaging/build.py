@@ -1,7 +1,7 @@
 """Builds the npm package and the PyPI wheels from `zig build release` output.
 
     zig build release
-    python packaging/build.py --version 0.2.0 [--out dist-packages]
+    python packaging/build.py --version 0.3.0 [--out dist-packages]
 
 Produces, in --out:
     npm/                        the npm package directory (`npm pack` / `npm publish` it)
@@ -172,7 +172,7 @@ def build_wheel(triple, binary, version, out):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", required=True, help="package version, e.g. 0.2.0 (a leading v is dropped)")
+    ap.add_argument("--version", required=True, help="package version, e.g. 0.3.0 (a leading v is dropped)")
     ap.add_argument("--release-dir", default=os.path.join(ROOT, "zig-out", "release"))
     ap.add_argument("--out", default=os.path.join(ROOT, "dist-packages"))
     args = ap.parse_args()

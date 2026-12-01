@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const version = "0.2.0";
+const version = "0.3.0";
 
 /// Targets produced by `zig build release`.
 const release_targets = [_]std.Target.Query{
@@ -59,6 +59,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(napi_tests).step);
+    const cpython_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/assets/cpython.zig"),
+            .target = target,
+            .optimize = optimize,
+            // The extension finds the Python C API with dlsym outside Windows.
+            .link_libc = target.result.os.tag != .windows,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(cpython_tests).step);
 
     // ---- end-to-end tests: drive the real binary through full workflows
     const e2e = b.addExecutable(.{

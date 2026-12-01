@@ -7,8 +7,11 @@
 #                      network access while user code runs (an audit hook: a
 #                      guard against accidents, not a security boundary)
 #   ZA_COVER_ROOT=dir  `cover` mode: only count coverage in files under dir
+#   ZA_COVER_LINES=f   `cover` mode: also write line coverage of the reached
+#                      functions to f: {"files": {path: {"lines", "hit"}}}
 import dataclasses
 import importlib.util
+import inspect
 import io
 import json
 import math
@@ -146,6 +149,21 @@ def load(src, fn_name):
     return f
 
 
+_loop = []
+
+
+def settle(v):
+    """The result of an async function: its awaited value (or exception),
+    run on one event loop kept for the whole recording."""
+    if inspect.isawaitable(v):
+        if not _loop:
+            import asyncio
+
+            _loop.append(asyncio.new_event_loop())
+        return _loop[0].run_until_complete(v)
+    return v
+
+
 def call_once(f, args, raw):
     """One recorded call: {"ok": v} or {"err": name, "msg": text}, plus
     "mut", "out" and "blocked" when they apply."""
@@ -155,7 +173,7 @@ def call_once(f, args, raw):
     blocked_before = _guard["blocked"]
     _guard["on"] = SANDBOX
     try:
-        rec = {"ok": encode(f(*args))}
+        rec = {"ok": encode(settle(f(*args)))}
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as e:  # noqa: BLE001 - exceptions are recorded behavior
@@ -183,10 +201,13 @@ def _bucket(n):
 
 def coverage_tracer(root):
     """Line-transition coverage for files under `root`: each (file, previous
-    line, line, hit-count bucket) is one feature."""
+    line, line, hit-count bucket) is one feature. Also keeps, across all
+    cases, every line executed and every function entered, for `lines()`."""
     root = os.path.normcase(os.path.abspath(root))
     counts = {}
     mine = {}
+    hit = {}
+    codes = set()
 
     def local(frame, event, arg):
         if event == "line":
@@ -194,6 +215,7 @@ def coverage_tracer(root):
             key = (frame.f_code.co_filename, prev, frame.f_lineno)
             last[id(frame)] = frame.f_lineno
             counts[key] = counts.get(key, 0) + 1
+            hit.setdefault(frame.f_code.co_filename, set()).add(frame.f_lineno)
         elif event == "return":
             last.pop(id(frame), None)
         return local
@@ -206,8 +228,12 @@ def coverage_tracer(root):
         fn = frame.f_code.co_filename
         ok = mine.get(fn)
         if ok is None:
+            # "<frozen ...>" and "<string>" are not files, though abspath
+            # would place them in the current directory.
             p = os.path.normcase(os.path.abspath(fn))
-            ok = mine[fn] = (p.startswith(root + os.sep) and os.sep + "site-packages" + os.sep not in p and os.sep + ".za" + os.sep not in p)
+            ok = mine[fn] = (not fn.startswith("<") and p.startswith(root + os.sep) and os.sep + "site-packages" + os.sep not in p and os.sep + ".za" + os.sep not in p)
+        if ok:
+            codes.add(frame.f_code)
         return local if ok else None
 
     def take():
@@ -216,7 +242,25 @@ def coverage_tracer(root):
         last.clear()
         return feats
 
-    return glob, take
+    def lines():
+        """Line coverage of the functions the cases reached: for each file,
+        the lines that can run (statement starts, without the `def` line)
+        and the ones that did."""
+        import dis
+
+        files = {}
+        for code in codes:
+            entry = files.setdefault(code.co_filename, set())
+            for _, line in dis.findlinestarts(code):
+                if line is not None and line != code.co_firstlineno:
+                    entry.add(line)
+        out = {}
+        for fn, can in files.items():
+            if can:
+                out[os.path.abspath(fn)] = {"lines": sorted(can), "hit": sorted(can & hit.get(fn, set()))}
+        return {"files": out}
+
+    return glob, take, lines
 
 
 # ------------------------------------------------------------------ main
@@ -254,14 +298,20 @@ def main():
             out.append(json.dumps(rec, ensure_ascii=False, allow_nan=False))
         with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("".join(line + "\n" for line in out))
+        lines_path = os.environ.get("ZA_COVER_LINES")
+        if tracer and lines_path:
+            with open(lines_path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(tracer[2]()) + "\n")
     elif mode == "bench":
         sink = 0
+        # An async original is timed with its awaiting, as callers see it.
+        call = (lambda *a: settle(f(*a))) if inspect.iscoroutinefunction(f) else f
 
         def once():
             nonlocal sink
             for args in cases:
                 try:
-                    if f(*args) is not None:
+                    if call(*args) is not None:
                         sink += 1
                 except Exception:  # noqa: BLE001
                     sink -= 1

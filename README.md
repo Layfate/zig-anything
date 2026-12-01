@@ -64,13 +64,13 @@ case 22: different value
 Paste this into your coding agent:
 
 ```text
-Install zig-anything with npm i -g https://github.com/Layfate/zig-anything/releases/download/v0.2.0/zig-anything-0.2.0.tgz, then run zig-anything setup-agent. Run zig-anything plan, port each function in that order until zig-anything gate passes for it, then switch callers to it with zig-anything integrate.
+Install zig-anything with npm i -g https://github.com/Layfate/zig-anything/releases/download/v0.3.0/zig-anything-0.3.0.tgz, then run zig-anything setup-agent. Run zig-anything plan, port each function in that order until zig-anything gate passes for it, then switch callers to it with zig-anything integrate.
 ```
 
 Or install it yourself:
 
 ```sh
-npm i -g https://github.com/Layfate/zig-anything/releases/download/v0.2.0/zig-anything-0.2.0.tgz
+npm i -g https://github.com/Layfate/zig-anything/releases/download/v0.3.0/zig-anything-0.3.0.tgz
 zig-anything setup-agent   # registers the MCP server with Claude Code, Cursor and VS Code
 ```
 
@@ -82,15 +82,18 @@ Each [release](https://github.com/Layfate/zig-anything/releases/latest) also shi
 zig-anything plan src/                        # what to port, in what order
 zig-anything init src/text.mjs slugify        # scaffold zig-port/slugify
 zig-anything record slugify                   # record what the original does
+zig-anything coverage slugify                 # lines no recorded case executes
 $EDITOR zig-port/slugify/src/port.zig         # write the port
 zig-anything diff slugify                     # repeat until every case matches
-zig-anything gate slugify                     # done means this passes
+zig-anything gate slugify --min-coverage 90   # done means this passes
 zig-anything bench slugify                    # measure both sides on the same inputs
 zig-anything integrate slugify -- npm test    # switch callers to the port, verified
 ```
 
 - **Semantic comparison.** `1`, `1.0` and `1e0` are equal, object key order is ignored, NaN and ±Infinity survive the round trip, and thrown errors match returned Zig errors.
-- **Native bridge.** A finished port is callable from Node through a Node-API addon (with a WebAssembly fallback) and from Python through `ctypes`, so you can use it before the rest of the migration is done.
+- **Native bridge.** A finished port is callable from Node through a Node-API addon (WebAssembly fallback) and from Python through a CPython extension (`ctypes` fallback). TypedArrays and numpy arrays pass without copying, and `--targets all` cross-compiles both for every platform from one machine, so you can use the port before the rest of the migration is done.
+- **Coverage you can see.** `coverage` lists the lines of the original that no recorded case executes, so you know where the port is unchecked. `gate --min-coverage` makes a minimum part of done.
+- **Any module style.** `integrate` rewires ES modules, CommonJS, TypeScript and Python, and keeps async functions async.
 - **Agent-ready.** `zig-anything mcp` exposes every command as a Model Context Protocol tool.
 
 The [guide](docs/GUIDE.md) covers every command, configuration, the bridge, program units and limitations.
@@ -107,7 +110,7 @@ The [guide](docs/GUIDE.md) covers every command, configuration, the bridge, prog
 How to read these:
 
 - **"One process"** is wall time for a fresh process that loads the code and runs every case once, so it includes interpreter startup. **"Per call"** excludes startup and uses calibrated timed passes after a warm-up.
-- **Calling a port from the original language costs something.** Through the Python `ctypes` bridge, `levenshtein` goes from 48.4 µs to 6.8 µs per call, about 7×, not 164×. Through the Node addon, `fuzzyScore` is *slower* than calling it in place, because a 70 ns function in a JIT is cheaper than any language crossing. Port whole hot paths, or use the batch entry points.
+- **Calling a port from the original language costs something.** Through the native Python extension, `levenshtein` goes from 48.2 µs to 0.42 µs per call: 115×, not 164× (the `ctypes` fallback manages 7×). Through the Node addon, `fuzzyScore` is *slower* than calling it in place, because a 70 ns function in a JIT is cheaper than any language crossing. Port whole hot paths, or use the batch entry points.
 - **A JIT is a strong baseline.** The first `fuzzyScore` port matched every case but ran 2.6× slower than V8. Profiling found the cause, and the recorded cases stayed green through the fix. The story is in [examples/fuzzy-js](examples/fuzzy-js).
 
 Every number has a reproduce command in the [guide's benchmark section](docs/GUIDE.md#benchmarks). Your numbers will differ.
@@ -134,7 +137,8 @@ Zig has not reached 1.0, and each minor release can break existing code. zig-any
 
 | zig-anything | Zig | Status |
 | --- | --- | --- |
-| 0.2.x | 0.17.1 | Current. Tested in CI on Linux, macOS and Windows (x86_64 and arm64) |
+| 0.3.x | 0.17.1 | Current. Tested in CI on Linux, macOS and Windows (x86_64 and arm64) |
+| 0.2.x | 0.17.1 | Previous |
 
 - **The pinned version is the contract.** The tool, its scaffolded ports, harnesses and bridge code all target the version above. `build.zig.zon` declares it as `minimum_zig_version`, and CI builds and tests with exactly that version.
 - **Use the pinned version for your ports.** zig-anything runs `zig` from your `PATH`, or the compiler named by the `ZIG` environment variable or the `"zig"` setting in `zig-anything.json`. Other versions may work but are not tested.
@@ -152,7 +156,7 @@ Zig has not reached 1.0, and each minor release can break existing code. zig-any
 
 ## Scope
 
-A passing gate means "equal on every recorded case", not "proven equal", so the quality of a port depends on the quality of its inputs. `fuzz` searches for inputs the recording missed, and domain-specific inputs belong in `inputs.jsonl`. Function units take and return JSON-representable values. File, network and database side effects are not compared. The full list is in [Scope and limitations](docs/GUIDE.md#scope-and-limitations).
+A passing gate means "equal on every recorded case", not "proven equal", so the quality of a port depends on the quality of its inputs. `coverage` shows which lines of the original no case executes, `fuzz` searches for inputs the recording missed, and domain-specific inputs belong in `inputs.jsonl`. Function units take and return JSON-representable values. File, network and database side effects are not compared. The full list is in [Scope and limitations](docs/GUIDE.md#scope-and-limitations).
 
 ## License
 

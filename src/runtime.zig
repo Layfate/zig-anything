@@ -10,6 +10,7 @@
 //!                       network access while user code runs
 //!   ZA_WRITABLE=<dir>   the one directory the recorder may write to
 //!   ZA_EFFECTS=1        also record argument mutation and printed output
+//!   ZA_COVER_LINES=<f>  `cover` mode: also write line coverage to <f>
 
 const std = @import("std");
 const cli = @import("cli.zig");
@@ -27,6 +28,8 @@ pub const InvokeOptions = struct {
     iterations: u64 = 1,
     sandbox: bool = false,
     effects: bool = false,
+    /// `cover` mode: also write line coverage of the original to this file.
+    cover_lines: ?[]const u8 = null,
 };
 
 pub fn adapterOf(u: unit_mod.Unit) *const adapter.Adapter {
@@ -74,6 +77,7 @@ pub fn prepare(c: *cli.Ctx, u: unit_mod.Unit, mode: Mode, cases_path: []const u8
         env.put("ZA_WRITABLE", work) catch {};
     }
     if (o.effects) env.put("ZA_EFFECTS", "1") catch {};
+    if (o.cover_lines) |p| env.put("ZA_COVER_LINES", p) catch {};
     return .{ .argv = argv, .opts = .{
         .cwd = std.fs.path.dirname(source),
         .timeout_s = u.cfg.config.timeout,

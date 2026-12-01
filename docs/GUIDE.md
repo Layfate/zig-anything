@@ -18,8 +18,8 @@ case 22: different value
 - **One static binary**, about 0.75–1.1 MB, with no runtime dependencies. Written in Zig with only the standard library. Installable with npm or pip.
 - **Language-agnostic replay.** The original runs in its own runtime (Node or Python) through a small embedded recorder. The port runs as a native Zig harness. Results meet as JSON lines.
 - **Semantic comparison.** `1`, `1.0` and `1e0` are equal, object key order is ignored, and NaN/±Infinity survive the round trip. Thrown errors match returned Zig errors. Optionally, argument mutation and printed output are compared too.
-- **Whole-project migrations.** `plan` orders a project's functions (callees first, hot code first), `fuzz` finds inputs the recording missed, and `integrate` switches callers to a proven port with verification and automatic rollback.
-- **Fast native bridge.** A finished port is callable from Node through a Node-API addon (TypedArrays without copying, WebAssembly fallback) and from Python through `ctypes`.
+- **Whole-project migrations.** `plan` orders a project's functions (callees first, hot code first), `coverage` shows which lines of the original no recorded case executes, `fuzz` finds inputs the recording missed, and `integrate` switches callers to a proven port (ES modules, CommonJS, TypeScript, Python; sync or async) with verification and automatic rollback.
+- **Fast native bridge.** A finished port is callable from Node through a Node-API addon (TypedArrays without copying, WebAssembly fallback) and from Python through a CPython extension (numpy arrays and other buffers without copying, `ctypes` fallback), cross-compiled for every platform from one machine.
 - **Measured, not claimed.** `bench` times both sides on the same recorded inputs and reports a verdict, including when the port is *slower*.
 - **Agent-ready.** `zig-anything mcp` exposes every command as a Model Context Protocol tool with compact results, and `setup-agent` registers it with Claude Code, Cursor and VS Code.
 
@@ -92,8 +92,8 @@ Most of the gain is the build cache (`diff` and `gate` no longer run `zig build`
 **npm or pip.** Each release attaches an npm package (with the binaries for every platform) and a Python wheel per platform. They contain the prebuilt binary and nothing else:
 
 ```sh
-npm install -g https://github.com/Layfate/zig-anything/releases/download/v0.2.0/zig-anything-0.2.0.tgz
-pip install zig_anything-0.2.0-py3-none-<your platform>.whl   # downloaded from the release page
+npm install -g https://github.com/Layfate/zig-anything/releases/download/v0.3.0/zig-anything-0.3.0.tgz
+pip install zig_anything-0.3.0-py3-none-<your platform>.whl   # downloaded from the release page
 ```
 
 **Prebuilt binaries.** Download the archive for your platform from the [releases page](https://github.com/Layfate/zig-anything/releases). Builds exist for Linux (x86_64, aarch64; static musl), macOS (x86_64, Apple Silicon) and Windows (x86_64, aarch64). Put `zig-anything` on your `PATH`.
@@ -157,7 +157,7 @@ zig-anything bench fuzzyScore
 zig-anything integrate fuzzyScore -- npm test
 ```
 
-`zig-anything status` lists every unit in the project with its state (`stub`, `unrecorded`, `untested`, `failing`, `stale` or `passing`), its last diff and its speedup.
+`zig-anything status` lists every unit in the project with its state (`stub`, `unrecorded`, `untested`, `failing`, `stale` or `passing`), its last diff, its last measured coverage and its speedup.
 
 > **Safety:** `record` and `bench` **run your original code**, once or more per case. If it writes files, talks to a database or calls the network, it will do so. Record pure functions, or run on a copy with test credentials.
 
@@ -171,12 +171,13 @@ zig-anything integrate fuzzyScore -- npm test
 | `init <file> <function>` | Create a port unit (default `zig-port/<function>/`). `--out DIR` chooses the directory. `--force` regenerates the manifest and harness; your `port.zig` and `build.zig` are never overwritten. |
 | `record <unit>` | Run the original on generated cases plus `inputs.jsonl` (and `inputs.fuzz.jsonl`), twice, and write `cases.jsonl` and `recording.json`. Cases whose results differ between the two runs are marked flaky and skipped by `diff`. Flags: `--samples N`, `--seed N`, `--max-cases N`, `--no-verify`, `--no-generate`, `--effects` (also record argument mutation and printed output), `--sandbox` (block file writes, subprocesses and network), `--check` (fail if re-recording would change anything; writes nothing), `--jobs N`. |
 | `fuzz <unit>` | Mutate recorded inputs and keep the ones that reach new code in the original, in `inputs.fuzz.jsonl` for the next `record`. `--rounds N`, `--batch N`, `--seed N`, `--max-new N`, `--sandbox`, `--json`. |
+| `coverage <unit>` | Run the recorded cases through the original with line coverage and list the lines of the [reached code](#coverage) that no case executes. `--min PCT` (exit 1 below it), `--limit N`, `--jobs N`, `--json`. |
 | `build <unit>` | Compile the port and harness. `--optimize debug\|safe\|fast\|small` (default `safe`). Skipped when nothing it reads changed. |
 | `diff <unit>` | Build, replay every case, and report mismatches with arguments, expected and actual results. A crash or hang is reported on its case and the rest still run. Flags: `--tolerance X`, `--strict-errors`, `--limit N`, `--case 3,17`, `--effects`, `--jobs N`, `--no-build`, `--json`. |
 | `bench <unit>` | Time the original against the port (built with `-Doptimize=fast`) on the recorded inputs and give a verdict. Flags: `--runs N`, `--target-ms MS`, `--json`. |
-| `gate <unit>` | Every check must pass: port written, cases recorded, builds, `zig build test` passes, every case matches. `--bench` also requires the port to be at least as fast. |
-| `status [dir]` | Overview of all units, including which are integrated. `--json` is available. |
-| `bridge <unit>` | Make a finished port callable from the original code: a native Node-API addon + WebAssembly + `index.mjs` (+ `index.d.ts`) for JS/TS, a native library + `port.py` for Python. Replays every recorded case through every backend. `--optimize MODE`, `--no-native`, `--no-verify`. |
+| `gate <unit>` | Every check must pass: port written, cases recorded, builds, `zig build test` passes, every case matches. `--bench` also requires the port to be at least as fast; `--min-coverage PCT` also requires the cases to execute that share of the original's reached lines. |
+| `status [dir]` | Overview of all units, including the last coverage and which are integrated. `--json` is available. |
+| `bridge <unit>` | Make a finished port callable from the original code: a native Node-API addon + WebAssembly + `index.cjs` / `index.mjs` (+ `index.d.ts`) for JS/TS, a native CPython extension + a `ctypes` library + `port.py` for Python. Replays every recorded case through every backend. `--targets all\|LIST` also cross-compiles for other platforms. `--optimize MODE`, `--no-native`, `--no-verify`. |
 | `integrate <unit> [-- test command]` | Rewrite the original source so callers run the port, verify through the rewritten file (and your tests), and roll back automatically on failure. `--dry-run`, `--rollback`, `--force`, `--no-native`. |
 | `init-cli <name> -- <command...>` | Create a [program unit](#porting-whole-programs) for a whole command-line program in any language. `--cwd DIR`, `--out DIR`, `--force`. |
 | `setup-agent` | Register the MCP server with Claude Code (`.mcp.json`), Cursor and VS Code in this project, merging with existing configuration. `--client NAME`, `--agents-md`, `--dry-run`. |
@@ -265,13 +266,31 @@ Then, per function:
 ```sh
 zig-anything init src/text.mjs normalize
 zig-anything record normalize
+zig-anything coverage normalize                                 # lines no recorded case executes
 zig-anything fuzz normalize && zig-anything record normalize   # inputs that reach new code
 # write zig-port/normalize/src/port.zig until `diff` is green
-zig-anything gate normalize
+zig-anything gate normalize --min-coverage 90
 zig-anything integrate normalize -- npm test
 ```
 
-`integrate` builds and verifies the bridge, backs up the source file (`zig-port/normalize/integration/`) and rewrites it. In an ES module, the function's name is imported from the bridge and the original is kept as `normalize__original`. In Python, the name is rebound right after the original's definition. It then replays every recorded case through the rewritten file and runs the command after `--`. If either fails, it restores the file byte for byte. `zig-anything integrate --rollback normalize` undoes it later. It refuses if the file changed since integrating, unless you pass `--force`. `--dry-run` shows the rewrite first. CommonJS files are not rewritten, because the bridge is an ES module.
+`integrate` builds and verifies the bridge, backs up the source file (`zig-port/normalize/integration/`) and rewrites it. In an ES module, the function's name is imported from the bridge and the original is kept as `normalize__original`. In a CommonJS module, the name comes from `require()` of the CommonJS binding, after a leading `'use strict'`, and `exports.normalize = …` definitions are handled too. In Python, the name is rebound right after the original's definition. An `async` original (JavaScript, TypeScript or Python) is bound to an async wrapper around the port, so callers still get a promise or a coroutine. It then replays every recorded case through the rewritten file and runs the command after `--`. If either fails, it restores the file byte for byte. `zig-anything integrate --rollback normalize` undoes it later. It refuses if the file changed since integrating, unless you pass `--force`. `--dry-run` shows the rewrite first.
+
+### Coverage
+
+A passing gate means the port matches the original on every recorded case. `coverage` shows what that leaves out:
+
+```text
+$ zig-anything coverage classify
+coverage 66.7%: the recorded cases execute 2 of 3 line(s) in the code they reach (1 file(s))  [zig-port/classify]
+
+never executed by a recorded case:
+  js/branchy.mjs
+      4  return 'magic';
+
+the port is unchecked on these lines: add inputs that reach them to zig-port/classify/inputs.jsonl, or run `zig-anything fuzz zig-port/classify`, then record again
+```
+
+It runs every recorded case through the original with line coverage on (V8 block coverage in Node, a `sys.settrace` tracer in Python), in files under the source file's directory. Only functions the cases reach count. A helper the function never calls is not part of the port, but a branch of a reached function that no case takes is behavior the port was never checked against. Coverage is per line: a line counts as executed when any part of it ran, so a ternary with one untaken branch still counts. `gate --min-coverage 90` (or `"min_coverage": 90` in `zig-anything.json`) makes a minimum part of done, and `status` shows the last result.
 
 ## Calling the port from your code
 
@@ -280,26 +299,32 @@ zig-anything integrate normalize -- npm test
 ```js
 // JavaScript / TypeScript: a native Node-API addon, with a WebAssembly fallback
 import { fuzzyScore, fuzzyScoreBatch, backend } from './zig-port/fuzzyScore/bridge/index.mjs';
+// CommonJS: the same binding
+const { fuzzyScore } = require('./zig-port/fuzzyScore/bridge/index.cjs');
 ```
 
 ```python
-# Python: a native library loaded with the standard library's ctypes.
+# Python: a native CPython extension, with a ctypes fallback.
 # `zig-anything bridge` prints the exact import snippet for your source file.
 levenshtein = _mod.levenshtein   # from zig-port/levenshtein/bridge/port.py
 ```
 
 The bindings keep the original name and parameters, raise matching exceptions (`RangeError`, `ValueError`, …) for errors the port returns, copy in-place changes to array arguments back to the caller, and are verified: `bridge` replays every recorded case through them, through every backend.
 
-**Node: native addon first.** `bridge` builds `port.node`, a Node-API addon for the current platform, next to the portable `port.wasm`. The addon converts arguments straight to the port's Zig types, with no JSON. A `Float64Array` (or another TypedArray whose element type matches a numeric slice parameter) is passed to the port without copying. It needs no Node headers, node-gyp or compiler other than Zig. `index.mjs` loads the addon when it can and falls back to WebAssembly otherwise. `backend` tells you which one is in use, and `ZIG_ANYTHING_BRIDGE=wasm` forces WebAssembly. The addon is built for the machine that runs `bridge`, so build it where the code runs (or rely on the fallback). **Python** loads a native library with `ctypes`, and calls cross as JSON.
+**Node: native addon first.** `bridge` builds `port.node`, a Node-API addon for the current platform, next to the portable `port.wasm`. The addon converts arguments straight to the port's Zig types, with no JSON. A `Float64Array` (or another TypedArray whose element type matches a numeric slice parameter) is passed to the port without copying. It needs no Node headers, node-gyp or compiler other than Zig. `index.cjs` (and its ES module entry `index.mjs`) loads the addon when it can and falls back to WebAssembly otherwise. `backend` tells you which one is in use, and `ZIG_ANYTHING_BRIDGE=wasm` forces WebAssembly.
+
+**Python: native extension first.** `bridge` builds `_zaport.pyd` (Windows) or `_zaport.so`, a CPython extension module, next to a portable library that `ctypes` loads. The extension converts arguments straight to the port's Zig types, with no JSON. A `str` is read in place, and an object with the buffer protocol (`array.array`, a numpy array, a `memoryview`) whose element type matches a numeric slice parameter is passed without copying, so a port taking `[]f64` writes straight into a numpy array. Lists still work, and in-place changes are copied back to them. It needs no Python headers or compiler other than Zig, and one build works with every CPython from 3.8 on. `port.py` uses it when it loads and falls back to `ctypes`, where calls cross as JSON, on free-threaded CPython and other Python implementations. `backend` tells you which one is in use, and `ZIG_ANYTHING_BRIDGE=ctypes` forces the fallback.
+
+**Other platforms.** The native modules are built for the machine that runs `bridge`. `bridge --targets all` (or a list such as `linux-x64,darwin-arm64,win32-x64`) also cross-compiles them for the other platforms into `bridge/<platform>/`, where the bindings look first, so the `bridge/` directory can ship with a package. Linux builds target glibc 2.17; on musl the bindings use the portable backend. Only the current machine's build is verified against the recorded cases.
 
 Per-call cost on the examples, including the call from the original language, measured with the same harness for every row (`python bench/e2e.py`; same machine as [Benchmarks](#benchmarks)):
 
-| | Original | Native addon | WebAssembly | `ctypes` |
-| --- | --- | --- | --- | --- |
-| `fuzzyScore`, Node.js | 69 ns | 145 ns | 1,806 ns | — |
-| `levenshtein`, Python | 48.4 µs | — | — | 6.8 µs (7x faster) |
+| | Original | Native module | Portable fallback |
+| --- | --- | --- | --- |
+| `fuzzyScore`, Node.js | 68 ns | 146 ns (addon) | 1,782 ns (WebAssembly) |
+| `levenshtein`, Python | 48.2 µs | 0.42 µs (extension, 115x faster) | 6.7 µs (`ctypes`, 7x faster) |
 
-The native addon has about a twelfth of the WebAssembly overhead, but a 70 ns function in a JIT is still cheaper to call in place than through any crossing. The bridge pays off when the function does real work. Otherwise port its caller too, or call it in batches (`…Batch` / `…_batch` cross once for many calls). `bridge` warns when `bench` shows this.
+Per call, the native modules cost about a twelfth (Node) and a sixteenth (Python) of the portable backends. Still, a 70 ns function in a JIT is cheaper to call in place than through any crossing. The bridge pays off when the function does real work. Otherwise port its caller too, or call it in batches (`…Batch` / `…_batch` cross once for many calls). `bridge` warns when `bench` shows this.
 
 ## Porting whole programs
 
@@ -358,6 +383,7 @@ Configuration is optional. zig-anything looks for a `zig-anything.json` in the c
   "cache": true,
   "effects": false,
   "sandbox": false,
+  "min_coverage": 0,
   "env": { "TZ": "UTC" }
 }
 ```
@@ -373,13 +399,14 @@ Configuration is optional. zig-anything looks for a `zig-anything.json` in the c
 | `jobs` | parallel processes for recording and replay (0 = one per CPU core) |
 | `cache` | skip `zig build` when nothing it reads changed (`--no-cache` overrides) |
 | `effects`, `sandbox` | defaults for `record --effects` and `record --sandbox` |
+| `min_coverage` | default for `gate --min-coverage` (0 = no requirement) |
 | `env` | extra environment variables for the original, e.g. a fixed `TZ` |
 
 Environment overrides: `ZIG_ANYTHING_NODE`, `ZIG_ANYTHING_PYTHON`, `ZIG`, `NO_COLOR`. Run `zig-anything help config` to see the defaults for your platform.
 
 ## MCP server
 
-`zig-anything mcp` speaks the Model Context Protocol over stdio. It exposes fourteen tools, one per command: `zig_anything_profile`, `_scan`, `_plan`, `_init`, `_init_cli`, `_record`, `_fuzz`, `_build`, `_diff`, `_bench`, `_bridge`, `_integrate`, `_gate` and `_status`. With them, a coding agent can drive a whole migration: plan, init, record, write the port, diff until green, gate, bridge, integrate.
+`zig-anything mcp` speaks the Model Context Protocol over stdio. It exposes fifteen tools, one per command: `zig_anything_profile`, `_scan`, `_plan`, `_init`, `_init_cli`, `_record`, `_fuzz`, `_coverage`, `_build`, `_diff`, `_bench`, `_bridge`, `_integrate`, `_gate` and `_status`. With them, a coding agent can drive a whole migration: plan, init, record, check coverage, write the port, diff until green, gate, bridge, integrate.
 
 Results are kept short, because an agent pays for every token it reads. Progress lines collapse to their final state, and output longer than about 6 KB keeps its first and last lines (where the summary and the next step are) with a note of what was left out. `diff` shows 3 mismatches and `plan` 10 steps unless asked for more. Any tool call can pass `"verbose": true` for the full output.
 
@@ -407,13 +434,13 @@ zig-anything is honest about what it can and cannot check:
 - **Languages:** JavaScript, TypeScript and Python sources. The scanners are lightweight tokenizers, not full parsers. They handle the declaration forms in common use (functions, arrow functions, `export` lists, CommonJS exports, TS overloads, Python annotations and multi-line signatures).
 - **Units are functions or whole programs.** A function unit is one top-level function with JSON-representable inputs and outputs; classes, closures, generators, callbacks and functions that mutate shared state need a wrapper function. A program unit compares stdout, stderr and exit codes, not files the program writes.
 - **Side effects are recorded only on request.** By default, only return values and thrown errors are compared. `record --effects` also records argument mutation and printed output. Writes to files, the network or a database are never compared. `record --sandbox` blocks them during recording, and those cases record the blocked error. The sandbox (Node's permission model, a Python audit hook) guards against accidents in code you trust, not against hostile code.
-- **Coverage is only as good as the inputs.** Generated cases find many edge cases and `fuzz` finds inputs that reach new code, but meaningful inputs for domain logic belong in `inputs.jsonl` (see [examples/fuzzy-js](../examples/fuzzy-js)). A passing gate means "equal on every recorded case", not "proven equal".
+- **Coverage is only as good as the inputs.** Generated cases find many edge cases, `coverage` shows the lines no case executes and `fuzz` finds inputs that reach new code, but meaningful inputs for domain logic belong in `inputs.jsonl` (see [examples/fuzzy-js](../examples/fuzzy-js)). A passing gate means "equal on every recorded case", not "proven equal", and 100% line coverage does not mean every path or value was tried.
 - **Nondeterminism:** results that depend on time, randomness or I/O are detected (flaky) and skipped, not compared.
 - **TypeScript** runs through Node's native type stripping, which supports erasable syntax only (no `enum` or `namespace` declarations). Configure a loader such as `tsx` for anything else.
 - **Per-call speed is not end-to-end speed.** Calling a port through `bridge` costs about 0.1 µs (Node, native addon), 2 µs (Node, WebAssembly) or 7 µs (Python) per call, so tiny functions can get slower. `bench` and `bridge` warn when that is likely.
-- **The native Node addon is built for the machine that runs `bridge`.** Elsewhere, `index.mjs` falls back to WebAssembly. Python bindings cross as JSON; there is no zero-copy path for Python yet.
+- **Native modules are verified only where `bridge` runs.** `--targets` cross-compiles them for other platforms, but those builds are not replayed against the recording until `bridge` runs there. Without a build for the platform, the bindings fall back to WebAssembly or `ctypes`. The CPython extension needs the default (GIL) build of CPython; free-threaded builds use `ctypes`.
 - **`plan` estimates call graphs from text.** It finds plain calls between top-level functions, not calls through methods, callbacks or dynamic dispatch, so treat its order as a strong suggestion.
-- **`integrate` rewrites ES modules, TypeScript and Python.** It refuses CommonJS files and async functions, and it rewrites only the function's definition. Code that reaches the original through other means (a re-export under another name, `module.__dict__`) keeps the original.
+- **`integrate` rewrites ES modules, CommonJS, TypeScript and Python**, for sync and async functions. It rewrites only the function's definition. Code that reaches the original through other means (a re-export under another name, `module.__dict__`) keeps the original.
 - **Not supported:** comparing file, network or database effects of function units, whole HTTP servers, and source languages other than JavaScript, TypeScript and Python for function units.
 
 ## Building from source
@@ -449,10 +476,11 @@ src/
 ├── hash.zig        SHA-256 content hashes (build cache, recordings, integration)
 ├── proc.zig        child processes, run concurrently
 ├── mcp.zig         MCP server
-├── cmd/            scan+init, plan, record, fuzz, build+diff, bench, gate+status, bridge,
+├── cmd/            scan+init, plan, record, fuzz, coverage, build+diff, bench, gate+status, bridge,
 │                   integrate, setup-agent, program units, profile
 └── assets/         files embedded in the binary: recorders, unit runtime (rt.zig),
-                    Node-API runtime (napi.zig), bindings, unit build.zig
+                    Node-API runtime (napi.zig), CPython runtime (cpython.zig), bindings,
+                    unit build.zig
 ```
 
 ## Contributing
