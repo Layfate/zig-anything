@@ -36,6 +36,8 @@ case 22: different value
 - [Writing a port](#writing-a-port)
 - [Configuration](#configuration)
 - [MCP server](#mcp-server)
+- [Why Zig](#why-zig)
+- [Zig version compatibility](#zig-version-compatibility)
 - [Scope and limitations](#scope-and-limitations)
 - [Building from source](#building-from-source)
 - [Contributing](#contributing) · [Changelog](../CHANGELOG.md)
@@ -426,6 +428,36 @@ Existing configuration files are merged, not replaced, and running it again chan
   }
 }
 ```
+
+## Why Zig
+
+zig-anything targets Zig because of what a gradual migration needs: small, self-contained native code that any runtime can call and that builds for every platform from one machine.
+
+| | Zig | Rust | Cython |
+| --- | --- | --- | --- |
+| Callable from Node and Python | Yes, through the C ABI, Node-API and WebAssembly | Yes, through napi-rs, PyO3 and WebAssembly | Python (CPython) only |
+| Cross-compiling | Built into the compiler, including libc; one machine builds all six release targets | Good, but targets with a C toolchain or libc usually need extra setup (cross, zigbuild) | One build per platform and Python version, or the stable ABI |
+| Memory safety | Runtime checks in Debug and ReleaseSafe builds; no compile-time guarantee | Guaranteed at compile time outside `unsafe` | Python's guarantees, until you use C-level types and pointers |
+| Learning curve for a one-function port | Small language, explicit allocation, no hidden control flow | Ownership and lifetimes take longer to learn | Lowest for Python developers: start from the Python code |
+| Stability and ecosystem | Pre-1.0: releases contain breaking changes, smaller package ecosystem | Stable since 2015, large ecosystem (crates.io) | Mature and stable, tied to CPython |
+
+**Choose Rust** when you need compile-time memory safety, are writing a large, long-lived native component, or need a mature library ecosystem. **Choose Cython** when the code only ever runs inside CPython and you want to speed it up without leaving Python's syntax. zig-anything is built for the case in between: replacing hot functions in JavaScript, TypeScript or Python codebases with small native ports, verified one at a time, that work from either runtime and ship to every platform without per-platform toolchains.
+
+Verification partly offsets the lack of compile-time memory safety. `diff` and `gate` build ports in ReleaseSafe mode by default, so bounds violations and integer overflow on any recorded input fail verification instead of reaching production. It is a test, not a proof: inputs that were never recorded are not checked.
+
+## Zig version compatibility
+
+Zig has not reached 1.0, and each minor release can break existing code. zig-anything therefore **pins one Zig version** instead of supporting a range:
+
+| zig-anything | Zig | Status |
+| --- | --- | --- |
+| 0.3.x | 0.17.1 | Current. Tested in CI on Linux, macOS and Windows (x86_64 and arm64) |
+| 0.2.x | 0.17.1 | Previous |
+
+- **The pinned version is the contract.** The tool, its scaffolded ports, harnesses and bridge code all target the version above. `build.zig.zon` declares it as `minimum_zig_version`, and CI builds and tests with exactly that version.
+- **Use the pinned version for your ports.** zig-anything runs `zig` from your `PATH`, or the compiler named by the `ZIG` environment variable or the `"zig"` setting in `zig-anything.json`. Other versions may work but are not tested.
+- **Upgrades happen in a minor release.** Moving to a new Zig version is a single change that updates the CI matrix, `build.zig.zon` and the scaffolding that `init` and `bridge` generate together, passes the full unit and end-to-end suite on every platform, and is recorded in the [changelog](../CHANGELOG.md) with any edits your existing ports need.
+- **Your recordings survive upgrades.** Recorded cases are plain JSON lines that don't depend on Zig. After upgrading Zig, run `zig-anything gate` on each unit to confirm every port still matches the original exactly.
 
 ## Scope and limitations
 
