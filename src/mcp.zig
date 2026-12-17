@@ -111,8 +111,10 @@ const tools = [_]Tool{
         .{ .prop = "force", .flag = "--force", .kind = .boolean, .help = "With rollback: discard later edits" },
         .{ .prop = "test_command", .kind = .array, .help = "Project tests to run after rewriting, e.g. [\"npm\",\"test\"]" },
     } },
-    .{ .name = "zig_anything_gate", .command = "gate", .description = "Definition of done: port written, cases recorded, builds, tests pass, every case matches.", .args = &.{
-        unit_arg,
+    .{ .name = "zig_anything_gate", .command = "gate", .description = "Check one port or every port in a project. A passing port builds, passes its tests and matches its recording.", .args = &.{
+        .{ .prop = "unit", .help = "Unit name or directory. With all=true, optionally give the directory to search." },
+        .{ .prop = "all", .flag = "--all", .kind = .boolean, .help = "Check every port under the selected directory" },
+        .{ .prop = "check_original", .flag = "--check-original", .kind = .boolean, .help = "Require the current original to reproduce the recording" },
         .{ .prop = "bench", .flag = "--bench", .kind = .boolean, .help = "Also require the port to be at least as fast" },
         .{ .prop = "min_coverage", .flag = "--min-coverage", .kind = .number, .help = "Also require this line coverage (percent)" },
     } },

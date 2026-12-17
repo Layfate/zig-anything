@@ -198,13 +198,15 @@ fn writeExpect(w: *Io.Writer, o: Outcome) !void {
     if (o.exit) |code| try w.print(",\"exit\":{d}}}}}", .{code}) else try w.writeAll(",\"exit\":null}}");
 }
 
-pub fn record(c: *cli.Ctx, u: unit_mod.Unit, args: cli.Parsed) !u8 {
+pub fn record(c: *cli.Ctx, u: unit_mod.Unit, args: cli.Parsed, check: bool) !u8 {
     const invs = try readInputs(c, u);
     try u.ensureWorkDir(c);
     const verify = !args.has("no-verify");
     const command_text = std.mem.join(c.arena, " ", u.manifest.command) catch "";
-    c.print("recording `{s}`: {d} invocation(s) in {s}\n", .{ command_text, invs.len, c.rel(u.cwd_abs) });
-    c.out.flush() catch {};
+    if (!check) {
+        c.print("recording `{s}`: {d} invocation(s) in {s}\n", .{ command_text, invs.len, c.rel(u.cwd_abs) });
+        c.out.flush() catch {};
+    }
 
     var aw: Io.Writer.Allocating = .init(c.gpa);
     defer aw.deinit();
@@ -233,6 +235,7 @@ pub fn record(c: *cli.Ctx, u: unit_mod.Unit, args: cli.Parsed) !u8 {
     }
     const cases_path = u.path(c.arena, unit_mod.cases_name);
     const previous = Io.Dir.cwd().readFileAlloc(c.io, cases_path, c.arena, .unlimited) catch null;
+    if (check) return @import("record.zig").reportCheck(c, u, previous, aw.written());
     const unchanged = previous != null and std.mem.eql(u8, previous.?, aw.written());
     if (!unchanged) try unit_mod.writeFile(c, cases_path, aw.written());
 

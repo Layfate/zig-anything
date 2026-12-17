@@ -44,6 +44,34 @@ fn isNumeric(v: json.Value) bool {
     };
 }
 
+fn integerText(v: json.Value, buf: *[21]u8) ?[]const u8 {
+    return switch (v) {
+        .integer => |i| std.fmt.bufPrint(buf, "{d}", .{i}) catch unreachable,
+        .number_string => |s| if (json.isNumberFormattedLikeAnInteger(s)) s else null,
+        else => null,
+    };
+}
+
+fn integerEqualsFloat(integer: []const u8, float: f64) bool {
+    if (!std.math.isFinite(float) or @trunc(float) != float) return false;
+    if (float >= -0x1p63 and float < 0x1p63) {
+        const exact = std.fmt.parseInt(i64, integer, 10) catch return false;
+        return exact == @as(i64, @intFromFloat(float));
+    }
+    // A finite f64 has at most 309 decimal integer digits.
+    const max_len = 310; // Including the sign.
+    if (integer.len > max_len) return false;
+    const big = std.math.big;
+    const limbs = comptime big.int.calcSetStringLimbCount(10, max_len);
+    var int_buf: [limbs]big.Limb = undefined;
+    var float_buf: [limbs]big.Limb = undefined;
+    var exact: big.int.Mutable = .init(&int_buf, 0);
+    exact.setString(10, integer) catch return false;
+    var from_float: big.int.Mutable = .init(&float_buf, 0);
+    _ = from_float.setFloat(float, .trunc);
+    return exact.toConst().eql(from_float.toConst());
+}
+
 fn numbersEqual(a: f64, b: f64, tol: f64) bool {
     if (std.math.isNan(a) or std.math.isNan(b)) return std.math.isNan(a) and std.math.isNan(b);
     if (a == b) return true;
@@ -57,13 +85,20 @@ fn numbersEqual(a: f64, b: f64, tol: f64) bool {
 /// element-wise.
 pub fn equal(a: json.Value, b: json.Value, opts: CompareOptions) bool {
     if (isNumeric(a) and isNumeric(b)) {
-        // Exact integer comparison first so large integers never lose precision.
         if (a == .integer and b == .integer) {
             if (opts.doubles) return @as(f64, @floatFromInt(a.integer)) == @as(f64, @floatFromInt(b.integer));
             return a.integer == b.integer;
         }
-        if (a == .number_string and b == .number_string) {
-            if (std.mem.eql(u8, a.number_string, b.number_string)) return true;
+        if (!opts.doubles) {
+            var a_buf: [21]u8 = undefined;
+            var b_buf: [21]u8 = undefined;
+            const ai = integerText(a, &a_buf);
+            const bi = integerText(b, &b_buf);
+            if (ai != null and bi != null) return std.mem.eql(u8, ai.?, bi.?);
+            if (opts.tolerance == 0) {
+                if (ai) |s| return integerEqualsFloat(s, asNumber(b).?);
+                if (bi) |s| return integerEqualsFloat(s, asNumber(a).?);
+            }
         }
         return numbersEqual(asNumber(a).?, asNumber(b).?, opts.tolerance);
     }
@@ -197,4 +232,24 @@ test "integers compare as doubles for JavaScript" {
     const one = try json.parseFromSliceLeaky(json.Value, a, "1", .{});
     const two = try json.parseFromSliceLeaky(json.Value, a, "2", .{});
     try std.testing.expect(!equal(one, two, .{ .doubles = true }));
+}
+
+test "Python integers keep their precision at the i64 boundary and beyond" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wide = try p(a, "9223372036854775808");
+    const next = try p(a, "9223372036854775809");
+    const largest_i64 = try p(a, "9223372036854775807");
+    const as_float = try p(a, "9223372036854775808.0");
+    try std.testing.expect(!equal(wide, next, .{}));
+    try std.testing.expect(!equal(wide, largest_i64, .{}));
+    try std.testing.expect(!equal(next, as_float, .{}));
+    try std.testing.expect(equal(as_float, wide, .{}));
+    try std.testing.expect(!equal(try p(a, "-9223372036854775810"), try p(a, "-9223372036854775809"), .{}));
+    try std.testing.expect(equal(wide, next, .{ .doubles = true }));
+    const power = @as(u256, 1) << 200;
+    const floored: json.Value = .{ .float = 0x1p200 };
+    try std.testing.expect(equal(try p(a, std.fmt.comptimePrint("{d}", .{power})), floored, .{}));
+    try std.testing.expect(!equal(try p(a, std.fmt.comptimePrint("{d}", .{power + 1})), floored, .{}));
 }

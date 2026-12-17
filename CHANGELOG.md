@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- `gate --check-original` reruns the original and checks that it still produces the saved recording. It works with function and program units and preserves their recordings.
+- `gate --all [dir]` checks every port unit under the chosen directory and reports a project-wide result. Use `--json` for a summary with each unit's checks. The MCP gate tool supports both new options.
+
+### Fixed
+
+- `integrate` restores the original source when verification cannot start or fails. The backup and recovery record are saved before the source is rewritten.
+- Comparisons preserve exact Python integers beyond Zig's signed 64-bit JSON integer range. JavaScript still compares numbers as doubles.
+- `record --check` now verifies program units without changing their recordings.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

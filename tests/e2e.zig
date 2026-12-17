@@ -20,7 +20,7 @@ const Ctx = struct {
     passed: usize = 0,
 };
 
-const Result = struct { code: u8, out: []const u8 };
+const Result = struct { code: u8, out: []const u8, stdout: []const u8 = "" };
 
 fn cli(c: *Ctx, cwd: []const u8, args: []const []const u8) !Result {
     var argv: std.ArrayList([]const u8) = .empty;
@@ -31,7 +31,7 @@ fn cli(c: *Ctx, cwd: []const u8, args: []const []const u8) !Result {
         .exited => |x| x,
         else => 255,
     };
-    return .{ .code = code, .out = try std.mem.concat(c.a, u8, &.{ r.stdout, r.stderr }) };
+    return .{ .code = code, .out = try std.mem.concat(c.a, u8, &.{ r.stdout, r.stderr }), .stdout = r.stdout };
 }
 
 fn check(c: *Ctx, name: []const u8, ok: bool, r: ?Result) void {
@@ -170,10 +170,50 @@ fn programWorkflow(c: *Ctx) !void {
     expect(c, "diff passes with a correct rewrite", r, 0, "11/11 cases match");
     r = try cli(c, c.work, &.{ "diff", "wc", "--compare-stderr", "--exact-newlines" });
     check(c, "strict comparison flags are accepted", r.code == 0 or r.code == 1, r);
-    r = try cli(c, c.work, &.{ "gate", "wc" });
-    expect(c, "gate passes for the program", r, 0, "PASSED: wc is a faithful port");
+    r = try cli(c, c.work, &.{ "gate", "wc", "--check-original" });
+    expect(c, "gate checks that the original program still reproduces its recording", r, 0, "the current original reproduces the recording");
     r = try cli(c, c.work, &.{ "bench", "wc", "--runs", "1" });
     expect(c, "bench times whole processes", r, 0, "verdict:");
+}
+
+fn gateAll(c: *Ctx) !void {
+    std.debug.print("gate every port\n", .{});
+    var r = try cli(c, c.work, &.{ "gate", "--all" });
+    expect(c, "gate --all checks every unit in the configured units directory", r, 0, "4/4 unit(s) passed");
+
+    const source = join(c, &.{ c.work, "py", "mathutil.py" });
+    const cases_path = join(c, &.{ c.work, "zig-port", "digit_sum", "cases.jsonl" });
+    const original = try Io.Dir.cwd().readFileAlloc(c.io, source, c.a, .unlimited);
+    const cases = try Io.Dir.cwd().readFileAlloc(c.io, cases_path, c.a, .unlimited);
+    const changed = try std.mem.concat(c.a, u8, &.{ original, "\n\ndef digit_sum(n: int) -> int:\n    return 999\n" });
+    try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = source, .data = changed });
+    defer Io.Dir.cwd().writeFile(c.io, .{ .sub_path = source, .data = original }) catch {};
+
+    r = try cli(c, c.work, &.{ "gate", "--all", "zig-port", "--check-original", "--json" });
+    const Summary = struct {
+        passed: bool,
+        passing: usize,
+        total: usize,
+        units: []const struct {
+            unit: []const u8,
+            passed: bool,
+            checks: []const struct { name: []const u8, state: []const u8 },
+        },
+    };
+    const summary = std.json.parseFromSliceLeaky(Summary, c.a, r.stdout, .{ .ignore_unknown_fields = true }) catch null;
+    var saw_drift = false;
+    if (summary) |s| for (s.units) |u| {
+        if (!std.mem.eql(u8, u.unit, "digit_sum") or u.passed) continue;
+        for (u.checks) |ch| {
+            if (std.mem.eql(u8, ch.name, "original") and std.mem.eql(u8, ch.state, "fail")) saw_drift = true;
+        }
+    };
+    check(c, "gate --all returns valid JSON and reports the changed original while checking other units", r.code == 1 and summary != null and !summary.?.passed and summary.?.passing == 3 and summary.?.total == 4 and saw_drift, r);
+    const after = try Io.Dir.cwd().readFileAlloc(c.io, cases_path, c.a, .unlimited);
+    check(c, "gate --check-original leaves the recording intact", std.mem.eql(u8, cases, after), r);
+
+    r = try cli(c, c.work, &.{ "gate", "--all", "solutions" });
+    expect(c, "gate --all fails for a directory with no units", r, 1, "no port units");
 }
 
 /// Runs any program (node, python) and returns its exit code and output.
@@ -322,6 +362,10 @@ fn advanced(c: *Ctx) !void {
     expect(c, "integrate rolls back when the project's tests fail", r, 1, "rolled back");
     const after_fail = try Io.Dir.cwd().readFileAlloc(c.io, textutil, c.a, .unlimited);
     check(c, "the rollback restores the source byte for byte", std.mem.eql(u8, js_original, after_fail), r);
+    r = try cli(c, c.work, &.{ "integrate", "slugify", "--no-native", "--", "za-test-command-that-does-not-exist" });
+    expect(c, "integrate rolls back when the test command cannot start", r, 3, "rolled back");
+    const after_missing = try Io.Dir.cwd().readFileAlloc(c.io, textutil, c.a, .unlimited);
+    check(c, "a test startup failure restores the source byte for byte", std.mem.eql(u8, js_original, after_missing), r);
     r = try cli(c, c.work, &.{ "integrate", "slugify", "--", "node", "-e", "import('./js/textutil.mjs').then((m) => process.exit(m.slugify('Hello World!') === 'hello-world' ? 0 : 1))" });
     expect(c, "integrate wires the port into the source and verifies it", r, 0, "recorded cases match through the integrated");
     r = try runTool(c, c.work, &.{ "node", "-e", "import('./js/textutil.mjs').then((m) => console.log(m.slugify('A B'), m.wordCount('a b c'), typeof m.slugify__original))" });
@@ -639,6 +683,7 @@ pub fn main(init: std.process.Init) !u8 {
     try workflow(&c, .{ .label = "typescript: mean", .source = "ts/stats.ts", .function = "mean", .solution = "mean.zig" });
     try workflow(&c, .{ .label = "python: digit_sum", .source = "py/mathutil.py", .function = "digit_sum", .solution = "digit_sum.zig" });
     try programWorkflow(&c);
+    try gateAll(&c);
     try advanced(&c);
     try coverageChecks(&c);
     try regressions(&c);

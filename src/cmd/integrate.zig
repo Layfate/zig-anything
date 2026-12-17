@@ -424,21 +424,13 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
         return 1;
     }
 
-    // 2. Back up, then rewrite.
-    const backup_rel = std.fmt.allocPrint(c.arena, "{s}/original{s}", .{ record_dir, std.fs.path.extension(u.source_abs) }) catch return c.fail("out of memory", .{});
-    Io.Dir.cwd().createDirPath(c.io, u.path(c.arena, record_dir)) catch |err| return c.fail("cannot create {s}: {s}", .{ c.rel(u.path(c.arena, record_dir)), @errorName(err) });
-    try writeFile(c, u.path(c.arena, backup_rel), original);
-    try writeFile(c, u.source_abs, rewritten);
+    // The bridge build can take time. Preserve edits made while it was running.
+    const current = Io.Dir.cwd().readFileAlloc(c.io, u.source_abs, c.arena, .limited(16 << 20)) catch |err|
+        return c.fail("cannot reread {s}: {s}", .{ c.rel(u.source_abs), @errorName(err) });
+    if (!std.mem.eql(u8, current, original)) return c.fail("{s} changed while the bridge was being built. Retry integration.", .{c.rel(u.source_abs)});
 
-    // 3. Verify through the rewritten source.
-    const failure = try verify(c, u, effects, args.positional[@min(1, args.positional.len)..]);
-    if (failure) |why| {
-        // 4. Roll back on any failure.
-        try writeFile(c, u.source_abs, original);
-        Io.Dir.cwd().deleteTree(c.io, u.path(c.arena, record_dir)) catch {};
-        c.report("{s}; rolled back {s} to the original", .{ why, c.rel(u.source_abs) });
-        return 1;
-    }
+    // 2. Save the backup and rollback record before touching the source.
+    const backup_rel = std.fmt.allocPrint(c.arena, "{s}/original{s}", .{ record_dir, std.fs.path.extension(u.source_abs) }) catch return c.fail("out of memory", .{});
     const rec: Record = .{
         .source = m.source,
         .backup = backup_rel,
@@ -448,7 +440,33 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     var aw: Io.Writer.Allocating = .init(c.arena);
     json.Stringify.value(rec, .{ .whitespace = .indent_2 }, &aw.writer) catch return c.fail("out of memory", .{});
     aw.writer.writeByte('\n') catch return c.fail("out of memory", .{});
+    const integration_dir = u.path(c.arena, record_dir);
+    Io.Dir.cwd().createDir(c.io, integration_dir, .default_dir) catch |err|
+        return c.fail("cannot create {s}: {s}", .{ c.rel(integration_dir), @errorName(err) });
+    var keep_record = false;
+    defer if (!keep_record) Io.Dir.cwd().deleteTree(c.io, integration_dir) catch |err|
+        c.warn("could not remove {s}: {s}", .{ c.rel(integration_dir), @errorName(err) });
+    try writeFile(c, u.path(c.arena, backup_rel), original);
     try writeFile(c, u.path(c.arena, record_dir ++ "/" ++ record_name), aw.written());
+
+    // 3. Restore the source on any failed write or verification. Keep recovery
+    // data if writing the original back also fails.
+    var verified = false;
+    keep_record = true;
+    defer if (!verified) {
+        if (writeFile(c, u.source_abs, original)) {
+            keep_record = false;
+            c.report("rolled back {s} to the original", .{c.rel(u.source_abs)});
+        } else |_| {
+            c.hint("the backup is available. Retry with `zig-anything integrate --rollback {s} --force`", .{c.rel(u.dir)});
+        }
+    };
+    try writeFile(c, u.source_abs, rewritten);
+    if (try verify(c, u, effects, args.positional[1..])) |why| {
+        c.report("{s}", .{why});
+        return 1;
+    }
+    verified = true;
     c.print("{s}integrated{s} {s} into {s}: callers now run the Zig port{s}\n", .{ c.s(.green), c.s(.reset), m.function, c.rel(u.source_abs), if (js and !args.has("no-native")) " (native addon, WebAssembly fallback)" else "" });
     c.print("  original kept as {s}__original; undo with: zig-anything integrate --rollback {s}\n", .{ m.function, c.rel(u.dir) });
     return 0;
@@ -490,13 +508,16 @@ fn rollback(c: *cli.Ctx, u: unit_mod.Unit, force: bool) !u8 {
     const original = Io.Dir.cwd().readFileAlloc(c.io, u.path(c.arena, rec.backup), c.arena, .limited(16 << 20)) catch |err|
         return c.fail("cannot read the backup {s}: {s}", .{ c.rel(u.path(c.arena, rec.backup)), @errorName(err) });
     if (!std.mem.eql(u8, &hash.of(original), rec.original_sha256)) return c.fail("the backup {s} is damaged (its hash changed); restore from version control", .{c.rel(u.path(c.arena, rec.backup))});
-    const current = Io.Dir.cwd().readFileAlloc(c.io, u.source_abs, c.arena, .limited(16 << 20)) catch "";
-    if (!std.mem.eql(u8, &hash.of(current), rec.integrated_sha256) and !force) {
+    const current = Io.Dir.cwd().readFileAlloc(c.io, u.source_abs, c.arena, .limited(16 << 20)) catch null;
+    const already_original = if (current) |text| std.mem.eql(u8, text, original) else false;
+    if (!already_original and !force and (current == null or !std.mem.eql(u8, &hash.of(current.?), rec.integrated_sha256))) {
         c.hint("rolling back would discard those edits; pass --force to restore the original anyway", .{});
         return c.fail("{s} changed after it was integrated", .{c.rel(u.source_abs)});
     }
-    try writeFile(c, u.source_abs, original);
-    Io.Dir.cwd().deleteTree(c.io, u.path(c.arena, record_dir)) catch {};
+    if (!already_original) try writeFile(c, u.source_abs, original);
+    const integration_dir = u.path(c.arena, record_dir);
+    Io.Dir.cwd().deleteTree(c.io, integration_dir) catch |err|
+        return c.fail("restored {s} but could not remove {s}: {s}", .{ c.rel(u.source_abs), c.rel(integration_dir), @errorName(err) });
     c.print("{s}rolled back{s} {s}: {s} runs the original again\n", .{ c.s(.green), c.s(.reset), c.rel(u.source_abs), u.manifest.function });
     return 0;
 }

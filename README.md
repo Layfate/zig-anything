@@ -53,7 +53,7 @@ case 22: different value
 ## Install
 
 ```sh
-npm i -g https://github.com/Layfate/zig-anything/releases/download/v0.3.0/zig-anything-0.3.0.tgz
+npm i -g https://github.com/Layfate/zig-anything/releases/download/v0.4.0/zig-anything-0.4.0.tgz
 zig-anything setup-agent   # registers the MCP server with Claude Code, Cursor and VS Code
 ```
 
@@ -62,7 +62,7 @@ Python wheels and standalone binaries for every platform are on the [releases pa
 Or hand it to your coding agent:
 
 ```text
-Install zig-anything with npm i -g https://github.com/Layfate/zig-anything/releases/download/v0.3.0/zig-anything-0.3.0.tgz, then run zig-anything setup-agent. Run zig-anything plan, port each function in that order until zig-anything gate passes for it, then switch callers to it with zig-anything integrate.
+Install zig-anything with npm i -g https://github.com/Layfate/zig-anything/releases/download/v0.4.0/zig-anything-0.4.0.tgz, then run zig-anything setup-agent. Run zig-anything plan, port each function in that order until zig-anything gate passes for it, then switch callers to it with zig-anything integrate.
 ```
 
 ## Usage
@@ -74,7 +74,7 @@ zig-anything record slugify                   # record what the original does
 zig-anything coverage slugify                 # lines no recorded case reaches
 $EDITOR zig-port/slugify/src/port.zig         # write the port
 zig-anything diff slugify                     # repeat until every case matches
-zig-anything gate slugify --min-coverage 90   # done means this passes
+zig-anything gate slugify --check-original --min-coverage 90
 zig-anything bench slugify                    # time both sides on the same inputs
 zig-anything integrate slugify -- npm test    # switch callers, verified
 ```

@@ -94,8 +94,8 @@ Most of the gain is the build cache (`diff` and `gate` no longer run `zig build`
 **npm or pip.** Each release attaches an npm package (with the binaries for every platform) and a Python wheel per platform. They contain the prebuilt binary and nothing else:
 
 ```sh
-npm install -g https://github.com/Layfate/zig-anything/releases/download/v0.3.0/zig-anything-0.3.0.tgz
-pip install zig_anything-0.3.0-py3-none-<your platform>.whl   # downloaded from the release page
+npm install -g https://github.com/Layfate/zig-anything/releases/download/v0.4.0/zig-anything-0.4.0.tgz
+pip install zig_anything-0.4.0-py3-none-<your platform>.whl   # downloaded from the release page
 ```
 
 **Prebuilt binaries.** Download the archive for your platform from the [releases page](https://github.com/Layfate/zig-anything/releases). Builds exist for Linux (x86_64, aarch64; static musl), macOS (x86_64, Apple Silicon) and Windows (x86_64, aarch64). Put `zig-anything` on your `PATH`.
@@ -177,7 +177,7 @@ zig-anything integrate fuzzyScore -- npm test
 | `build <unit>` | Compile the port and harness. `--optimize debug\|safe\|fast\|small` (default `safe`). Skipped when nothing it reads changed. |
 | `diff <unit>` | Build, replay every case, and report mismatches with arguments, expected and actual results. A crash or hang is reported on its case and the rest still run. Flags: `--tolerance X`, `--strict-errors`, `--limit N`, `--case 3,17`, `--effects`, `--jobs N`, `--no-build`, `--json`. |
 | `bench <unit>` | Time the original against the port (built with `-Doptimize=fast`) on the recorded inputs and give a verdict. Flags: `--runs N`, `--target-ms MS`, `--json`. |
-| `gate <unit>` | Every check must pass: port written, cases recorded, builds, `zig build test` passes, every case matches. `--bench` also requires the port to be at least as fast; `--min-coverage PCT` also requires the cases to execute that share of the original's reached lines. |
+| `gate <unit>` or `gate --all [dir]` | Verify one port or every unit under a directory. `--check-original` also checks that the current original reproduces the recording. `--bench` requires the port to be at least as fast. `--min-coverage PCT` requires the cases to execute that share of the original's reached lines. `--json` gives per-unit checks and an overall result. |
 | `status [dir]` | Overview of all units, including the last coverage and which are integrated. `--json` is available. |
 | `bridge <unit>` | Make a finished port callable from the original code: a native Node-API addon + WebAssembly + `index.cjs` / `index.mjs` (+ `index.d.ts`) for JS/TS, a native CPython extension + a `ctypes` library + `port.py` for Python. Replays every recorded case through every backend. `--targets all\|LIST` also cross-compiles for other platforms. `--optimize MODE`, `--no-native`, `--no-verify`. |
 | `integrate <unit> [-- test command]` | Rewrite the original source so callers run the port, verify through the rewritten file (and your tests), and roll back automatically on failure. `--dry-run`, `--rollback`, `--force`, `--no-native`. |
@@ -188,6 +188,14 @@ zig-anything integrate fuzzyScore -- npm test
 Global flags: `--no-color`, `--color`, `--no-cache` (always run the compiler).
 
 A `<unit>` is a unit directory (`zig-port/slugify`) or just its name (`slugify`), which is looked up in the configured units directory.
+
+Run this in CI before integrating ports to catch drift in the original and verify every port in the project.
+
+```sh
+zig-anything gate --all --check-original --json
+```
+
+`--all` searches the configured units directory by default. Pass a directory to search a subset. The command exits with code 1 if a check fails or it finds no units, and code 3 if a unit cannot be loaded or checked. `--check-original` runs the original code using the recording options. For an integrated function unit, roll back the integration before using this check.
 
 **Exit codes:** `0` success · `1` a check failed (mismatches, compile errors, gate) · `2` usage error · `3` runtime or environment error (missing tool, unreadable file).
 
@@ -451,7 +459,8 @@ Zig has not reached 1.0, and each minor release can break existing code. zig-any
 
 | zig-anything | Zig | Status |
 | --- | --- | --- |
-| 0.3.x | 0.17.1 | Current. Tested in CI on Linux, macOS and Windows (x86_64 and arm64) |
+| 0.4.x | 0.17.1 | Current. Tested in CI on Linux, macOS and Windows (x86_64 and arm64) |
+| 0.3.x | 0.17.1 | Previous |
 | 0.2.x | 0.17.1 | Previous |
 
 - **The pinned version is the contract.** The tool, its scaffolded ports, harnesses and bridge code all target the version above. `build.zig.zon` declares it as `minimum_zig_version`, and CI builds and tests with exactly that version.

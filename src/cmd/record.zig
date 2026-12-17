@@ -193,10 +193,20 @@ fn sameEffects(a: json.Value, b: json.Value) bool {
 
 pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     const u = try unit_mod.load(c, args.pos(0));
-    if (u.isCli()) return program.record(c, u, args);
+    return runUnit(c, u, args, args.has("check"));
+}
+
+pub fn checkOriginal(c: *cli.Ctx, u: unit_mod.Unit) !bool {
+    var discard: Io.Writer.Discarding = .init(&.{});
+    var quiet = c.*;
+    quiet.out = &discard.writer;
+    return try runUnit(&quiet, u, .{ .positional = &.{}, .names = &.{}, .values = &.{} }, true) == 0;
+}
+
+fn runUnit(c: *cli.Ctx, u: unit_mod.Unit, args: cli.Parsed, check: bool) !u8 {
+    if (u.isCli()) return program.record(c, u, args, check);
     try integrate.refuseIfIntegrated(c, u, "recording");
     const cfg = u.cfg.config;
-    const check = args.has("check");
     // --check replays the saved options unless flags override them.
     const saved: ?Recording = if (check) loadRecording(c, u) else null;
     if (check and saved == null) c.warn("no {s} in {s}; checking with the current options", .{ recording_name, c.rel(u.dir) });
@@ -348,7 +358,7 @@ fn runtimeVersion(c: *cli.Ctx, u: unit_mod.Unit) []const u8 {
 }
 
 /// `record --check`: compares a fresh recording with cases.jsonl.
-fn reportCheck(c: *cli.Ctx, u: unit_mod.Unit, previous: ?[]const u8, fresh: []const u8) cli.Reported!u8 {
+pub fn reportCheck(c: *cli.Ctx, u: unit_mod.Unit, previous: ?[]const u8, fresh: []const u8) cli.Reported!u8 {
     const old = previous orelse {
         c.print("{s}not reproducible{s}: {s} has no cases.jsonl yet\n", .{ c.s(.red), c.s(.reset), c.rel(u.dir) });
         return 1;

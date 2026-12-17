@@ -52,7 +52,7 @@ const commands = [_]Command{
     .{ .name = "bench", .usage = "bench <unit>", .summary = "time original vs port and give a verdict", .flags = &bench_cmd.flags, .run = bench_cmd.run },
     .{ .name = "bridge", .usage = "bridge <unit>", .summary = "make the port callable from the original code (native module + portable fallback)", .flags = &bridge_cmd.flags, .run = bridge_cmd.run },
     .{ .name = "integrate", .usage = "integrate <unit> [-- test command]", .summary = "wire the port into the original source, verified, with automatic rollback", .flags = &integrate_cmd.flags, .run = integrate_cmd.run },
-    .{ .name = "gate", .usage = "gate <unit>", .summary = "check that a port is done (exit 0) or not (exit 1)", .flags = &gate_cmd.gate_flags, .run = gate_cmd.runGate },
+    .{ .name = "gate", .usage = "gate <unit> | gate --all [dir]", .summary = "check whether the selected ports are ready", .flags = &gate_cmd.gate_flags, .run = gate_cmd.runGate },
     .{ .name = "status", .usage = "status [dir]", .summary = "overview of every unit", .flags = &gate_cmd.status_flags, .run = gate_cmd.runStatus },
     .{ .name = "setup-agent", .usage = "setup-agent", .summary = "register the MCP server with Claude Code, Cursor and VS Code in this project", .flags = &agent_cmd.flags, .run = agent_cmd.run },
     .{ .name = "mcp", .usage = "mcp", .summary = "serve the commands as MCP tools over stdio", .flags = &mcp.flags, .run = runMcp },

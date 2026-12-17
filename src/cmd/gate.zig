@@ -5,7 +5,6 @@ const std = @import("std");
 const json = std.json;
 const cli = @import("../cli.zig");
 const config = @import("../config.zig");
-const jsonx = @import("../jsonx.zig");
 const cases_mod = @import("../cases.zig");
 const unit_mod = @import("../unit.zig");
 const runtime = @import("../runtime.zig");
@@ -14,9 +13,12 @@ const bench = @import("bench.zig");
 const program = @import("program.zig");
 const integrate = @import("integrate.zig");
 const coverage = @import("coverage.zig");
+const record = @import("record.zig");
 const Io = std.Io;
 
 pub const gate_flags = [_]cli.Flag{
+    .{ .name = "all", .help = "check every port unit under the configured units directory or the given directory" },
+    .{ .name = "check-original", .help = "require the current original to reproduce the recording" },
     .{ .name = "bench", .help = "also require the port to be at least as fast as the original" },
     .{ .name = "tolerance", .value = "X", .help = "float tolerance for the diff check" },
     .{ .name = "strict-errors", .help = "error names must match exactly" },
@@ -34,8 +36,25 @@ const Check = struct {
     detail: []const u8,
 };
 
+const GateResult = struct {
+    unit: []const u8,
+    passed: bool,
+    checks: []const Check,
+};
+
 pub fn runGate(c: *cli.Ctx, args: cli.Parsed) !u8 {
+    if (args.positional.len > 1) return c.fail("pass one unit or use `gate --all [dir]`", .{});
+    if (args.has("all")) return runAll(c, args);
     const u = try unit_mod.load(c, args.pos(0));
+    const result = try checkUnit(c, u, args);
+    if (args.has("json")) {
+        try json.Stringify.value(result, .{}, c.out);
+        try c.out.writeByte('\n');
+    }
+    return if (result.passed) 0 else 1;
+}
+
+fn checkUnit(c: *cli.Ctx, u: unit_mod.Unit, args: cli.Parsed) !GateResult {
     const json_out = args.has("json");
     var checks: std.ArrayList(Check) = .empty;
     const add = struct {
@@ -74,6 +93,21 @@ pub fn runGate(c: *cli.Ctx, args: cli.Parsed) !u8 {
         .state = if (stable > 0) .pass else .fail,
         .detail = if (stable > 0) std.fmt.allocPrint(c.arena, "{d} deterministic case(s)", .{stable}) catch "" else "run `zig-anything record` first",
     }, json_out);
+
+    if (args.has("check-original")) {
+        const ch: Check = if (stable == 0)
+            .{ .name = "original", .state = .skip, .detail = "needs recorded cases" }
+        else if (integrate.isIntegrated(c, u.dir))
+            .{ .name = "original", .state = .fail, .detail = "roll back integration before checking the original" }
+        else if (record.checkOriginal(c, u) catch |err| switch (err) {
+            error.Reported => false,
+            else => return err,
+        })
+            .{ .name = "original", .state = .pass, .detail = "the current original reproduces the recording" }
+        else
+            .{ .name = "original", .state = .fail, .detail = "could not reproduce the recording. Run `zig-anything record --check` for details" };
+        add(c, &checks, ch, json_out);
+    }
 
     const built = try unit_mod.build(c, u, .safe, "zig-out", null);
     add(c, &checks, .{ .name = "builds", .state = if (built) .pass else .fail, .detail = if (built) "-Doptimize=safe" else "compile errors above" }, json_out);
@@ -132,23 +166,72 @@ pub fn runGate(c: *cli.Ctx, args: cli.Parsed) !u8 {
     for (checks.items) |ch| {
         if (ch.state != .pass) failed += 1;
     }
-    if (json_out) {
-        c.print("{{\"unit\":", .{});
-        jsonx.writeString(c.out, u.manifest.name) catch {};
-        c.print(",\"passed\":{},\"checks\":[", .{failed == 0});
-        for (checks.items, 0..) |ch, i| {
-            if (i != 0) c.print(",", .{});
-            c.print("{{\"name\":\"{s}\",\"state\":\"{s}\",\"detail\":", .{ ch.name, @tagName(ch.state) });
-            jsonx.writeString(c.out, ch.detail) catch {};
-            c.print("}}", .{});
+    if (!json_out) {
+        if (failed == 0) {
+            c.print("{s}PASSED{s}: {s} is a faithful port\n", .{ c.s(.green), c.s(.reset), u.manifest.name });
+        } else {
+            c.print("{s}NOT DONE{s}: {d} check(s) did not pass\n", .{ c.s(.red), c.s(.reset), failed });
         }
-        c.print("]}}\n", .{});
-    } else if (failed == 0) {
-        c.print("{s}PASSED{s}: {s} is a faithful port\n", .{ c.s(.green), c.s(.reset), u.manifest.name });
-    } else {
-        c.print("{s}NOT DONE{s}: {d} check(s) did not pass\n", .{ c.s(.red), c.s(.reset), failed });
     }
-    return if (failed == 0) 0 else 1;
+    return .{ .unit = u.manifest.name, .passed = failed == 0, .checks = checks.items };
+}
+
+fn runAll(c: *cli.Ctx, args: cli.Parsed) !u8 {
+    const root = try unitsRoot(c, args.pos(0));
+    const dirs = try discoverUnits(c, root, null);
+    const json_out = args.has("json");
+    var writer: json.Stringify = .{ .writer = c.out };
+    if (json_out) {
+        try writer.beginObject();
+        try writer.objectField("units");
+        try writer.beginArray();
+    }
+
+    var passing: usize = 0;
+    var errors: usize = 0;
+    for (dirs) |dir| {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        var ctx = c.*;
+        ctx.arena = arena.allocator();
+        const result: ?GateResult = blk: {
+            const u = unit_mod.load(&ctx, dir) catch break :blk null;
+            break :blk checkUnit(&ctx, u, args) catch |err| switch (err) {
+                error.Reported => null,
+                else => return err,
+            };
+        };
+        if (result) |r| {
+            if (r.passed) passing += 1;
+        } else {
+            errors += 1;
+            if (!json_out) c.print("could not check {s}\n", .{ctx.rel(dir)});
+        }
+        if (json_out) try writer.write(.{
+            .path = ctx.rel(dir),
+            .unit = if (result) |r| r.unit else std.fs.path.basename(dir),
+            .passed = if (result) |r| r.passed else false,
+            .checks = if (result) |r| r.checks else &[_]Check{.{ .name = "gate", .state = .fail, .detail = "could not run checks. See stderr" }},
+        });
+    }
+    const passed = dirs.len > 0 and passing == dirs.len;
+    if (json_out) {
+        try writer.endArray();
+        try writer.objectField("passed");
+        try writer.write(passed);
+        try writer.objectField("total");
+        try writer.write(dirs.len);
+        try writer.objectField("passing");
+        try writer.write(passing);
+        try writer.endObject();
+        try c.out.writeByte('\n');
+    } else if (dirs.len == 0) {
+        c.print("no port units under {s}\n", .{c.rel(root)});
+    } else {
+        c.print("\n{d}/{d} unit(s) passed\n", .{ passing, dirs.len });
+    }
+    if (errors != 0) return 3;
+    return if (passed) 0 else 1;
 }
 
 // ---------------------------------------------------------------- status
@@ -239,40 +322,54 @@ pub fn inspect(c: *cli.Ctx, dir: []const u8) ?UnitStatus {
     return s;
 }
 
-pub fn runStatus(c: *cli.Ctx, args: cli.Parsed) !u8 {
-    const root = if (args.pos(0)) |p|
-        c.abs(p) catch return c.fail("out of memory", .{})
-    else blk: {
-        const cfg = try config.load(c, c.cwd);
-        const units = std.fs.path.join(c.arena, &.{ cfg.root, cfg.config.units_dir }) catch return c.fail("out of memory", .{});
-        Io.Dir.cwd().access(c.io, units, .{}) catch break :blk c.cwd;
-        break :blk units;
-    };
-    var list: std.ArrayList(UnitStatus) = .empty;
-    if (inspect(c, root)) |s| list.append(c.arena, s) catch {};
-    {
-        var dir = Io.Dir.cwd().openDir(c.io, root, .{ .iterate = true }) catch return c.fail("cannot open {s}", .{c.rel(root)});
-        defer dir.close(c.io);
-        var walker = dir.walkSelectively(c.gpa) catch return c.fail("out of memory", .{});
-        defer walker.deinit();
-        while (walker.next(c.io) catch null) |entry| {
-            if (entry.kind != .directory) continue;
-            const name = entry.basename;
-            if (name[0] == '.' or std.mem.eql(u8, name, "node_modules") or std.mem.eql(u8, name, "zig-out") or
-                std.mem.eql(u8, name, "zig-out-fast") or std.mem.eql(u8, name, "src")) continue;
-            const full = std.fs.path.join(c.arena, &.{ root, entry.path }) catch continue;
-            if (inspect(c, full)) |s| {
-                list.append(c.arena, s) catch {};
-                continue; // units don't nest
-            }
-            if (entry.depth() < 4) walker.enter(c.io, entry) catch {};
+fn unitsRoot(c: *cli.Ctx, given: ?[]const u8) cli.Reported![]const u8 {
+    if (given) |p| return c.abs(p) catch return c.fail("out of memory", .{});
+    const cfg = try config.load(c, c.cwd);
+    const units = std.fs.path.join(c.arena, &.{ cfg.root, cfg.config.units_dir }) catch return c.fail("out of memory", .{});
+    Io.Dir.cwd().access(c.io, units, .{}) catch return c.cwd;
+    return units;
+}
+
+fn hasManifest(c: *cli.Ctx, dir: []const u8) cli.Reported!bool {
+    const path = std.fs.path.join(c.arena, &.{ dir, unit_mod.manifest_name }) catch return c.fail("out of memory", .{});
+    return unit_mod.exists(c, path);
+}
+
+fn discoverUnits(c: *cli.Ctx, root: []const u8, max_depth: ?usize) cli.Reported![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    if (try hasManifest(c, root)) list.append(c.arena, root) catch return c.fail("out of memory", .{});
+    var dir = Io.Dir.cwd().openDir(c.io, root, .{ .iterate = true }) catch return c.fail("cannot open {s}", .{c.rel(root)});
+    defer dir.close(c.io);
+    var walker = dir.walkSelectively(c.gpa) catch return c.fail("out of memory", .{});
+    defer walker.deinit();
+    while (walker.next(c.io) catch |err| return c.fail("cannot list units in {s}: {s}", .{ c.rel(root), @errorName(err) })) |entry| {
+        if (entry.kind != .directory) continue;
+        const name = entry.basename;
+        if (name[0] == '.' or std.mem.eql(u8, name, "node_modules") or std.mem.eql(u8, name, "zig-out") or
+            std.mem.eql(u8, name, "zig-out-fast") or std.mem.eql(u8, name, "src")) continue;
+        const full = std.fs.path.join(c.arena, &.{ root, entry.path }) catch return c.fail("out of memory", .{});
+        if (try hasManifest(c, full)) {
+            list.append(c.arena, full) catch return c.fail("out of memory", .{});
+            continue; // units don't nest
         }
+        if (max_depth == null or entry.depth() < max_depth.?)
+            walker.enter(c.io, entry) catch |err| return c.fail("cannot open {s}: {s}", .{ c.rel(full), @errorName(err) });
     }
-    std.mem.sort(UnitStatus, list.items, {}, struct {
-        fn lt(_: void, x: UnitStatus, y: UnitStatus) bool {
-            return std.mem.lessThan(u8, x.dir, y.dir);
+    std.mem.sort([]const u8, list.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
         }
     }.lt);
+    return list.items;
+}
+
+pub fn runStatus(c: *cli.Ctx, args: cli.Parsed) !u8 {
+    const root = try unitsRoot(c, args.pos(0));
+    const dirs = try discoverUnits(c, root, 4);
+    var list: std.ArrayList(UnitStatus) = .empty;
+    for (dirs) |dir| {
+        if (inspect(c, dir)) |s| list.append(c.arena, s) catch return c.fail("out of memory", .{});
+    }
 
     if (args.has("json")) {
         std.json.Stringify.value(list.items, .{}, c.out) catch {};
