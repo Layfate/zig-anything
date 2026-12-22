@@ -15,7 +15,7 @@ case 22: different value
 
 *That mismatch is real: the first Zig port counted bytes, but JavaScript counts UTF-16 code units. The recording caught it.*
 
-- **One static binary**, about 0.75–1.1 MB, with no runtime dependencies. Written in Zig with only the standard library. Installable with npm or pip.
+- **One static binary**, about 1.0–1.4 MB, with no runtime dependencies. Written in Zig with only the standard library. Installable with npm or pip.
 - **Language-agnostic replay.** The original runs in its own language, one of [twelve](#languages), through a small embedded recorder. The port runs as a native Zig harness. Results meet as JSON lines.
 - **Semantic comparison.** `1`, `1.0` and `1e0` are equal, object key order is ignored, and NaN/±Infinity survive the round trip. Thrown errors match returned Zig errors. Optionally, argument mutation and printed output are compared too.
 - **Whole-project migrations.** `plan` orders a project's functions (callees first, hot code first), `coverage` shows which lines of the original no recorded case executes, `fuzz` finds inputs the recording missed, and `integrate` switches callers to a proven port (ES modules, CommonJS, TypeScript, Python; sync or async) with verification and automatic rollback.
@@ -95,8 +95,8 @@ Most of the gain is the build cache (`diff` and `gate` no longer run `zig build`
 **npm or pip.** Each release attaches an npm package (with the binaries for every platform) and a Python wheel per platform. They contain the prebuilt binary and nothing else:
 
 ```sh
-npm install -g https://github.com/Layfate/zig-anything/releases/download/v0.4.0/zig-anything-0.4.0.tgz
-pip install zig_anything-0.4.0-py3-none-<your platform>.whl   # downloaded from the release page
+npm install -g https://github.com/Layfate/zig-anything/releases/download/v0.5.0/zig-anything-0.5.0.tgz
+pip install zig_anything-0.5.0-py3-none-<your platform>.whl   # downloaded from the release page
 ```
 
 **Prebuilt binaries.** Download the archive for your platform from the [releases page](https://github.com/Layfate/zig-anything/releases). Builds exist for Linux (x86_64, aarch64; static musl), macOS (x86_64, Apple Silicon) and Windows (x86_64, aarch64). Put `zig-anything` on your `PATH`.

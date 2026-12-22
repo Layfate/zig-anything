@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Added
 
 - **Nine more source languages for function units:** Rust, C, Java, Kotlin, C#, Swift, Ruby, PHP and PowerShell. `scan`, `plan`, `init`, `record`, `diff`, `bench` and `gate` (with `--check-original`) work for all of them; `coverage` and `fuzz` also for Ruby. `bridge`, `integrate`, `profile` and `--sandbox` remain JavaScript, TypeScript and Python only and refuse other languages with a message. See [Languages](docs/GUIDE.md#languages).
@@ -15,6 +17,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Changed
 
 - `init` names the unit's directory without characters Windows does not allow (`valid?` becomes `zig-port/valid`).
+- Release binaries are larger (about 1.0–1.4 MB) because of the nine embedded recorders and their scanners.
 
 ### Fixed
 
