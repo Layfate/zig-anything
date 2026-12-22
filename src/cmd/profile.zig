@@ -159,8 +159,8 @@ fn markPortable(c: *cli.Ctx, rows: []Row) void {
 pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     const script_arg = args.pos(0) orelse return c.fail("usage: zig-anything profile <script> [-- args...]", .{});
     const script = c.abs(script_arg) catch return c.fail("out of memory", .{});
-    const language = lang.Language.fromPath(script) orelse
-        return c.fail("cannot profile '{s}': supported scripts are .js .mjs .cjs .ts .mts .cts .py", .{script_arg});
+    const known = lang.Language.fromPath(script);
+    const language = if (known != null and adapter.forLanguage(known.?).bridge != null) known.? else return c.fail("cannot profile '{s}': supported scripts are .js .mjs .cjs .ts .mts .cts .py", .{script_arg});
     Io.Dir.cwd().access(c.io, script, .{}) catch return c.fail("{s} does not exist", .{script_arg});
     const top = try cli.parseInt(usize, c, args, "top", 15);
     const cfg = (try config.load(c, c.cwd)).config;
@@ -172,7 +172,7 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     var rows: []Row = &.{};
     var total_ns: f64 = 0;
     var wall_ns: u64 = 0;
-    if (adapter.forLanguage(language).bridge == .node) {
+    if (language.isJs()) {
         const extra = std.mem.concat(c.arena, []const u8, &.{
             &.{ "--cpu-prof", "--cpu-prof-dir", work, "--cpu-prof-name", "profile.cpuprofile", script },
             script_args,

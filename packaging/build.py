@@ -35,7 +35,7 @@ WHEEL_TAGS = {
     "aarch64-windows": "win_arm64",
 }
 
-DESCRIPTION = "Port JavaScript, TypeScript and Python code to Zig one piece at a time, and prove every port behaves exactly like the original."
+DESCRIPTION = "Port code to Zig one piece at a time, and prove every port behaves exactly like the original. JavaScript, TypeScript, Python, Rust, C, Java, Kotlin, C#, Swift, Ruby, PHP and PowerShell functions."
 
 
 def exe_name(triple):

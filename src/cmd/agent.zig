@@ -85,7 +85,8 @@ const md_section = md_begin ++
     \\3. Write `zig-port/<unit>/src/port.zig`; run `diff <unit>` until every case matches.
     \\4. `gate <unit>` must pass. Do not edit `cases.jsonl` to make a port pass.
     \\5. `bridge <unit>`, then `integrate <unit> -- <test command>` to switch callers to
-    \\   the port; it rolls back by itself if anything fails.
+    \\   the port (JavaScript, TypeScript and Python only); it rolls back by itself if
+    \\   anything fails.
     \\
 ++ md_end ++ "\n";
 

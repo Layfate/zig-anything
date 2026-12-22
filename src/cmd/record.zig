@@ -168,8 +168,10 @@ fn recordRuns(c: *cli.Ctx, u: unit_mod.Unit, inputs: []const []const u8, runs: u
         outs[i] = u.workPath(c.arena, name catch return c.fail("out of memory", .{}));
         jobs[i] = try runtime.prepare(c, u, .run, sp, outs[i], o);
     };
-    const results = try proc.runMany(c, jobs);
-    for (results) |r| if (!r.ok) return runtime.reportFailure(c, u, r);
+    const counts = c.arena.alloc(usize, jobs.len) catch return c.fail("out of memory", .{});
+    const per = (inputs.len + shards - 1) / shards;
+    for (counts, 0..) |*n, i| n.* = @min(per, inputs.len -| (i % shards) * per);
+    try runtime.runRecorders(c, u, jobs, outs, counts);
     const per_run = c.arena.alloc([]const []const u8, runs) catch return c.fail("out of memory", .{});
     for (per_run, 0..) |*lines, run_i| {
         var all: std.ArrayList([]const u8) = .empty;
@@ -225,6 +227,10 @@ fn runUnit(c: *cli.Ctx, u: unit_mod.Unit, args: cli.Parsed, check: bool) !u8 {
     const user_count = try readUserInputs(c, u, &inputs);
     var generated: usize = 0;
     if (generate) {
+        if (runtime.adapterOf(u).typed) for (u.manifest.params) |p| if (p.type == .any) {
+            c.hint("add argument lists to {s} and run `zig-anything record --no-generate`", .{c.rel(u.path(c.arena, unit_mod.inputs_name))});
+            return c.fail("cannot generate values of type {s} for parameter '{s}'", .{ p.native orelse "?", p.name });
+        };
         const g = gen.generate(c.arena, u.manifest.params, opts) catch return c.fail("out of memory", .{});
         generated = g.len;
         inputs.appendSlice(c.arena, g) catch return c.fail("out of memory", .{});
@@ -326,7 +332,12 @@ fn runUnit(c: *cli.Ctx, u: unit_mod.Unit, args: cli.Parsed, check: bool) !u8 {
     printKinds(c, err_kinds);
     c.print("\n", .{});
     if (verify) c.print("  flaky     {d}{s}\n", .{ n_flaky, if (n_flaky > 0) " (results differed between two runs; diff skips them)" else "" });
-    if (effects) c.print("  effects   {d} case(s) mutated arguments or printed output; diff compares them\n", .{n_effects});
+    if (effects) {
+        c.print("  effects   {d} case(s) mutated arguments or printed output; diff compares them\n", .{n_effects});
+        if (!runtime.adapterOf(u).captures_output) c.warn("what the original prints is not recorded for {s}; only changed arguments are", .{u.manifest.lang_().displayName()});
+    }
+    if (err_kinds.get(runtime.crash_name)) |n| if (runtime.adapterOf(u).resumable)
+        c.warn("{d} call(s) ended the whole process (a trap, a memory error or exit) and are recorded as {s}; the port must return an error for them", .{ n, runtime.crash_name });
     if (n_blocked > 0) c.warn("{d} case(s) tried a file write, subprocess or network call that the sandbox blocked; their results include the blocked error", .{n_blocked});
     if (n_opaque > 0) c.warn("{d} result(s) contain functions, symbols or BigInts that JSON cannot carry; those cases cannot match", .{n_opaque});
     if (n_flaky * 2 > inputs.items.len) c.warn("most results are nondeterministic (time, randomness or I/O?); the recording is weak evidence", .{});

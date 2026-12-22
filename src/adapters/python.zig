@@ -38,5 +38,6 @@ pub const adapter: adapter_mod.Adapter = .{
     .requires_export = false,
     .bridge = .python,
     .numbers_are_doubles = false,
+    .cover = true,
     .sandbox_args = sandboxArgs,
 };

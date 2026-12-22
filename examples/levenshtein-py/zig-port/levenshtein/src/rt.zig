@@ -105,6 +105,22 @@ pub fn decode(comptime T: type, a: Allocator, v: json.Value) DecodeError!T {
     }
 }
 
+/// Set by the harness. Callers of a bridged port always get a string.
+var tag_bytes = false;
+
+/// Writes a returned string. JSON strings are Unicode, so in the harness
+/// bytes that are not valid UTF-8 are written as `{"$bytes":[...]}`, as the
+/// recorders do.
+fn encodeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
+    if (!tag_bytes or std.unicode.utf8ValidateSlice(s)) return writeString(w, s);
+    try w.writeAll("{\"$bytes\":[");
+    for (s, 0..) |c, i| {
+        if (i != 0) try w.writeByte(',');
+        try w.print("{d}", .{c});
+    }
+    try w.writeAll("]}");
+}
+
 /// Writes `s` as a JSON string literal.
 pub fn writeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
     try w.writeByte('"');
@@ -164,7 +180,7 @@ pub fn encode(w: *Io.Writer, value: anytype) Io.Writer.Error!void {
         },
         .pointer => |p| switch (p.size) {
             .slice => {
-                if (p.child == u8) return writeString(w, value);
+                if (p.child == u8) return encodeString(w, value);
                 try w.writeByte('[');
                 for (value, 0..) |item, i| {
                     if (i != 0) try w.writeByte(',');
@@ -174,7 +190,7 @@ pub fn encode(w: *Io.Writer, value: anytype) Io.Writer.Error!void {
             },
             .one => switch (@typeInfo(p.child)) {
                 .array => |arr| {
-                    if (arr.child == u8) return writeString(w, value);
+                    if (arr.child == u8) return encodeString(w, value);
                     try encode(w, @as([]const arr.child, value));
                 },
                 else => try encode(w, value.*),
@@ -182,7 +198,7 @@ pub fn encode(w: *Io.Writer, value: anytype) Io.Writer.Error!void {
             else => @compileError("cannot encode " ++ @typeName(T)),
         },
         .array => |arr| {
-            if (arr.child == u8) return writeString(w, &value);
+            if (arr.child == u8) return encodeString(w, &value);
             try encode(w, @as([]const arr.child, &value));
         },
         .@"struct" => |s| {
@@ -355,6 +371,7 @@ fn usage() noreturn {
 
 /// Entry point used by the generated `harness.zig` of each unit.
 pub fn harnessMain(init: std.process.Init, comptime f: anytype) !void {
+    tag_bytes = true;
     const io = init.io;
     const gpa = init.gpa;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
@@ -603,6 +620,18 @@ fn addOne(x: i64) i64 {
 fn mayFail(x: f64) !f64 {
     if (x < 0) return error.Negative;
     return @sqrt(x);
+}
+
+test "strings that are not UTF-8 are tagged for diff, not for callers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s: []const u8 = "a\xff";
+    try std.testing.expectEqualStrings("\"a\xff\"", try encodeToString(a, s));
+    tag_bytes = true;
+    defer tag_bytes = false;
+    try std.testing.expectEqualStrings("{\"$bytes\":[97,255]}", try encodeToString(a, s));
+    try std.testing.expectEqualStrings("\"\u{e9}\"", try encodeToString(a, @as([]const u8, "\u{e9}")));
 }
 
 test "buildArgs injects allocators and checks arity" {

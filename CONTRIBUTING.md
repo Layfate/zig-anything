@@ -6,12 +6,16 @@ Thanks for helping! This guide covers the development loop and the bar a change 
 
 - [Zig 0.17.1](https://ziglang.org/download/)
 - Node.js 24 and Python 3.10+ (for the end-to-end tests)
+- Optional: `rustc`, a JDK, `kotlinc`, the .NET SDK, `swiftc`, `ruby`, `php` and PowerShell. The end-to-end tests skip a language whose tools are missing and say so.
 
 ```sh
 zig build test        # fast: unit tests
-zig build e2e         # full workflows on JS, TS and Python fixtures, plus the examples
+zig build e2e         # full workflows in every language, plus the examples
+zig build e2e -De2e=rust,c   # only some groups (listed in build.zig)
 zig fmt --check src tests bench build.zig
 ```
+
+The end-to-end groups run in parallel, each in its own directory under `.zig-cache/e2e/`, which is kept when the group fails. With `ZA_E2E_REQUIRE=1` a missing tool is a failure, as in the CI job that has all of them.
 
 CI runs all three on Linux, macOS and Windows.
 
@@ -37,10 +41,10 @@ Optimize only after profiling. Every optimization must keep `gate` green.
 
 Everything language-specific sits behind the adapter table in `src/adapter.zig`. A language needs:
 
-1. a `Language` tag and its file extensions in `lang.zig`, and a scanner in `src/scan.zig` (with tests),
-2. a recorder script in `src/assets/` that follows the run/bench/cover protocol and the `ZA_*` environment variables described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
-3. a file in `src/adapters/` that fills in an `Adapter`, one line in `adapter.forLanguage`, and its runtime command in `config.zig`,
-4. an e2e workflow with a fixture and a reference solution.
+1. a `Language` tag and its file extensions in `lang.zig`, and a scanner (with tests) in `src/scan.zig`, `src/scan_typed.zig` (languages with types and braces) or `src/scan_script.zig`,
+2. a recorder script in `src/assets/` that follows the run and bench protocol (cover is optional) and the `ZA_*` environment variables described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
+3. a file in `src/adapters/` that fills in an `Adapter`, one line in `adapter.forLanguage`, and its runtime command in `config.zig`; a compiled language also provides `launch`, which builds the original with the recorder,
+4. a project in `tests/langs/<language>` with the same `slugify`, `mean` and `scale` as the others (their Zig solutions are shared), and an entry in `languages` in `tests/e2e.zig` and in `e2e_groups` in `build.zig`.
 
 ## Packaging
 

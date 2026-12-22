@@ -41,13 +41,23 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
+      # The other source languages are tested with the tools the runner images
+      # ship. A Windows image's default JDK can be 8, which is too old.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
       - name: Format
         if: runner.os == 'Linux' && runner.arch == 'X64' && matrix.node == 24
         run: zig fmt --check src tests bench build.zig
       - name: Unit tests
         run: zig build test --summary all
       - name: End-to-end tests
-        run: zig build e2e
+        run: zig build e2e --summary all
+        env:
+          # The x86_64 Ubuntu images have every language: there, a missing
+          # tool is a failure instead of a skipped group.
+          ZA_E2E_REQUIRE: ${{ runner.os == 'Linux' && runner.arch == 'X64' && '1' || '' }}
 
   packages:
     name: release build and packages

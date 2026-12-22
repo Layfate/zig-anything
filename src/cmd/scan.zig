@@ -25,7 +25,7 @@ const ignored_dirs = std.StaticStringMap(void).initComptime(.{
     .{".venv"},         .{"venv"},     .{"env"},        .{".tox"},        .{"dist"},
     .{"build"},         .{"zig-out"},  .{".zig-cache"}, .{"zig-port"},    .{"target"},
     .{".next"},         .{"coverage"}, .{".za"},        .{".mypy_cache"}, .{".pytest_cache"},
-    .{"site-packages"},
+    .{"site-packages"}, .{"vendor"},   .{"obj"},        .{"Pods"},
 });
 
 pub const max_source_bytes = 2 << 20;
@@ -91,7 +91,7 @@ pub fn runScan(c: *cli.Ctx, args: cli.Parsed) !u8 {
         collect(c, target, &results) catch |err| return c.fail("cannot scan {s}: {s}", .{ c.rel(target), @errorName(err) });
     } else {
         if (lang.Language.fromPath(target) == null)
-            return c.fail("unsupported file type '{s}' (supported: .js .mjs .cjs .jsx .ts .mts .cts .tsx .py)", .{std.fs.path.extension(target)});
+            return c.fail("unsupported file type '{s}' (supported: " ++ lang.Language.extensions ++ ")", .{std.fs.path.extension(target)});
         if (scanFile(c, target)) |r| try results.append(c.arena, r);
     }
     std.mem.sort(FileResult, results.items, {}, struct {
@@ -141,8 +141,9 @@ pub fn runScan(c: *cli.Ctx, args: cli.Parsed) !u8 {
             try writeSignature(c.out, f);
             if (!f.exported) c.print("  {s}[not exported]{s}", .{ c.s(.yellow), c.s(.reset) });
             if (f.is_async) c.print("  {s}[async]{s}", .{ c.s(.dim), c.s(.reset) });
+            if (f.unsupported != null) c.print("  {s}[needs a wrapper]{s}", .{ c.s(.yellow), c.s(.reset) });
             c.print("\n", .{});
-            if (first_suggestion == null and f.exported) first_suggestion = .{ r.path, f.name };
+            if (first_suggestion == null and f.exported and f.unsupported == null) first_suggestion = .{ r.path, f.name };
         }
     }
     if (total == 0) {
@@ -164,15 +165,24 @@ pub fn runInit(c: *cli.Ctx, args: cli.Parsed) !u8 {
     const fn_name = args.pos(1) orelse return c.fail("usage: zig-anything init <source-file> <function>", .{});
     const source_abs = c.abs(file_arg) catch return c.fail("out of memory", .{});
     const language = lang.Language.fromPath(source_abs) orelse
-        return c.fail("unsupported file type '{s}' (supported: .js .mjs .cjs .jsx .ts .mts .cts .tsx .py)", .{std.fs.path.extension(source_abs)});
+        return c.fail("unsupported file type '{s}' (supported: " ++ lang.Language.extensions ++ ")", .{std.fs.path.extension(source_abs)});
     const text = Io.Dir.cwd().readFileAlloc(c.io, source_abs, c.arena, .limited(max_source_bytes)) catch |err|
         return c.fail("cannot read {s}: {s}", .{ file_arg, @errorName(err) });
     const fns = scan.scanSource(c.arena, language, text) catch return c.fail("out of memory", .{});
 
     var found: ?lang.Function = null;
+    var same_name: usize = 0;
     for (fns) |f| {
         if (!std.mem.eql(u8, f.name, fn_name)) continue;
-        if (found == null or (f.exported and !found.?.exported)) found = f;
+        same_name += 1;
+        const g = found orelse {
+            found = f;
+            continue;
+        };
+        // An exported function first, then one that can be a unit.
+        if (f.exported != g.exported) {
+            if (f.exported) found = f;
+        } else if (f.unsupported == null and g.unsupported != null) found = f;
     }
     const f = found orelse {
         var names: std.ArrayList([]const u8) = .empty;
@@ -182,16 +192,23 @@ pub fn runInit(c: *cli.Ctx, args: cli.Parsed) !u8 {
         return c.fail("no top-level function '{s}' in {s}", .{ fn_name, file_arg });
     };
     if (adapter.forLanguage(language).requires_export and !f.exported) {
-        c.hint("the recorder imports the module, so add `export` to `{s}` (or list it in module.exports)", .{fn_name});
+        switch (language) {
+            .rust => c.hint("the recorder calls it from another crate, so make `{s}` `pub`", .{fn_name}),
+            .swift => c.hint("the recorder calls it from another file, so remove `private` from `{s}`", .{fn_name}),
+            else => c.hint("the recorder imports the module, so add `export` to `{s}` (or list it in module.exports)", .{fn_name}),
+        }
         return c.fail("'{s}' is not exported from {s}", .{ fn_name, file_arg });
     }
+    if (f.unsupported) |why| return c.fail("'{s}' cannot be a unit as written: {s}", .{ fn_name, why });
+    if (same_name > 1 and !language.isJs() and language != .python)
+        c.warn("{s} has {d} functions named '{s}'; this unit is for the one on line {d} ({d} parameter(s))", .{ file_arg, same_name, fn_name, f.line, f.params.len });
     if (f.variadic) c.warn("'{s}' takes rest/variadic parameters; the recorder only passes the named ones", .{fn_name});
 
     const cfg = try config.load(c, c.cwd);
     const dir = if (args.get("out")) |o|
         c.abs(o) catch return c.fail("out of memory", .{})
     else
-        std.fs.path.join(c.arena, &.{ cfg.root, cfg.config.units_dir, fn_name }) catch return c.fail("out of memory", .{});
+        std.fs.path.join(c.arena, &.{ cfg.root, cfg.config.units_dir, unit_mod.directoryName(c.arena, fn_name) }) catch return c.fail("out of memory", .{});
 
     const manifest: unit_mod.Manifest = .{
         .name = fn_name,
@@ -200,6 +217,7 @@ pub fn runInit(c: *cli.Ctx, args: cli.Parsed) !u8 {
         .function = fn_name,
         .params = f.params,
         .returns = f.returns,
+        .returns_native = f.returns_native,
         .is_async = f.is_async,
     };
     const res = try unit_mod.scaffold(c, .{

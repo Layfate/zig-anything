@@ -389,6 +389,7 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     const u = try unit_mod.load(c, args.pos(0));
     if (u.isCli()) return c.fail("integrate is for function units; a ported program replaces the original by itself", .{});
     if (args.has("rollback")) return rollback(c, u, args.has("force"));
+    const kind = try runtime.requireBridge(c, u, "integrate");
     const m = u.manifest;
     if (isIntegrated(c, u.dir)) {
         c.hint("roll back first with `zig-anything integrate --rollback {s}`", .{c.rel(u.dir)});
@@ -396,7 +397,7 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     }
     const original = Io.Dir.cwd().readFileAlloc(c.io, u.source_abs, c.arena, .limited(16 << 20)) catch |err|
         return c.fail("cannot read {s}: {s}", .{ c.rel(u.source_abs), @errorName(err) });
-    const js = runtime.adapterOf(u).bridge == .node;
+    const js = kind == .node;
 
     // Where the binding is, as the source file would import it.
     const binding_abs = u.path(c.arena, if (js) "bridge/index.mjs" else "bridge/port.py");

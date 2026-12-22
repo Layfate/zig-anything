@@ -50,6 +50,7 @@ const FileLines = std.AutoArrayHashMapUnmanaged(u32, bool);
 /// measured.
 pub fn measure(c: *cli.Ctx, u: unit_mod.Unit, jobs: usize) cli.Reported!Summary {
     if (u.isCli()) return c.fail("coverage is for function units (program units have no coverage hook)", .{});
+    try runtime.requireCover(c, u);
     try integrate.refuseIfIntegrated(c, u, "measuring coverage");
     const cs = try cases_mod.load(c, u);
     if (cs.len == 0) return c.fail("no recorded cases; run `zig-anything record {s}` first", .{c.rel(u.dir)});

@@ -5,7 +5,7 @@
 <h1 align="center">zig-anything</h1>
 
 <p align="center"><b>Port hot code to Zig one function at a time, and prove each port matches.</b><br>
-JavaScript, TypeScript and Python functions. CLI programs in any language.</p>
+JavaScript, TypeScript, Python, Rust, C, Java, Kotlin, C#, Swift, Ruby, PHP and PowerShell functions. CLI programs in any language.</p>
 
 <p align="center">
 <a href="https://github.com/Layfate/zig-anything/releases/latest"><img src="https://img.shields.io/github/v/release/Layfate/zig-anything?style=flat&colorA=111111&colorB=f7a41d&label=release" alt="Latest release"></a>
@@ -83,6 +83,7 @@ zig-anything integrate slugify -- npm test    # switch callers, verified
 
 - **Semantic comparison.** `1`, `1.0` and `1e0` are equal, key order is ignored, NaN and ±Infinity survive, and thrown errors match Zig errors.
 - **Native bridge.** Call ports from Node (Node-API, WebAssembly fallback) and Python (CPython extension, `ctypes` fallback). TypedArrays and numpy arrays pass without copying. One machine cross-compiles every platform.
+- **Twelve source languages.** Compiled originals are built together with a recorder; a call that crashes the original is recorded as a crash and the rest still run. [What each language supports](docs/GUIDE.md#languages).
 - **Visible coverage.** `coverage` shows the lines no case executes; `gate --min-coverage` makes it part of done.
 - **Any module style.** `integrate` rewires ES modules, CommonJS, TypeScript and Python, sync or async.
 - **Agent-ready.** `zig-anything mcp` exposes every command as an MCP tool.
@@ -106,10 +107,12 @@ Ryzen 7 5700X, Windows 11, Zig 0.17.1, median of 5 runs. Crossing languages has 
 | Recording JavaScript | Node.js 22.6+ |
 | Recording TypeScript | Node.js 23.6+, or a configured loader |
 | Recording Python | Python 3.8+ |
+| Recording C | nothing more: it is compiled with `zig cc` |
+| Recording Rust, Java, Kotlin, C#, Swift, Ruby, PHP or PowerShell | that language's own [toolchain](docs/GUIDE.md#languages) |
 
 ## Limits
 
-A passing gate means "equal on every recorded case", not "proven equal". Use `coverage` and `fuzz` to find gaps, and put domain inputs in `inputs.jsonl`. Function units take and return JSON values; file, network and database effects are not compared. [Full list](docs/GUIDE.md#scope-and-limitations).
+A passing gate means "equal on every recorded case", not "proven equal". Use `coverage` and `fuzz` to find gaps, and put domain inputs in `inputs.jsonl`. Function units take and return JSON values; file, network and database effects are not compared. `bridge` and `integrate` work for JavaScript, TypeScript and Python; in the other languages you call the finished port yourself. [Full list](docs/GUIDE.md#scope-and-limitations).
 
 ## Documentation
 
