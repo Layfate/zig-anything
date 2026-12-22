@@ -1,5 +1,7 @@
-//! Lightweight source scanners that find top-level functions in JavaScript,
-//! TypeScript and Python files and infer parameter types.
+//! Lightweight source scanners that find top-level functions and infer
+//! parameter types. JavaScript, TypeScript and Python are here; languages
+//! with typed, C-like declarations are in scan_typed.zig, Ruby and PowerShell
+//! in scan_script.zig.
 //!
 //! These are not full parsers. They tokenize just enough (strings, comments,
 //! template literals, regex literals, bracket depth) to find top-level
@@ -18,6 +20,8 @@ pub fn scanSource(a: Allocator, language: Language, src: []const u8) ![]Function
     return switch (language) {
         .javascript, .typescript => scanJs(a, src),
         .python => scanPython(a, src),
+        .rust, .java, .c, .php, .csharp, .kotlin, .swift => @import("scan_typed.zig").scan(a, language, src),
+        .ruby, .powershell => @import("scan_script.zig").scan(a, language, src),
     };
 }
 
@@ -403,14 +407,14 @@ fn isArith(t: Tok) bool {
     return false;
 }
 
-const Scores = struct {
+pub const Scores = struct {
     num: i32 = 0,
     int: i32 = 0,
     str: i32 = 0,
     arr: i32 = 0,
     boolean: i32 = 0,
 
-    fn pick(s: Scores, name: []const u8) ParamType {
+    pub fn pick(s: Scores, name: []const u8) ParamType {
         const best = @max(s.num, s.int, s.str, s.arr, s.boolean);
         if (best <= 0) return nameHeuristic(name);
         if (s.arr == best) {
@@ -856,7 +860,7 @@ fn pyLiteralType(text: []const u8) ?ParamType {
 }
 
 /// Splits on commas at bracket depth 0, ignoring commas inside strings.
-fn splitTopLevel(a: Allocator, s: []const u8) ![]const []const u8 {
+pub fn splitTopLevel(a: Allocator, s: []const u8) ![]const []const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var depth: usize = 0;
     var start: usize = 0;

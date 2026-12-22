@@ -48,6 +48,8 @@ pub const Manifest = struct {
     function: []const u8 = "",
     params: []const lang.Param = &.{},
     returns: ?lang.ParamType = null,
+    /// The return type as the source spells it (compiled languages).
+    returns_native: ?[]const u8 = null,
     is_async: bool = false,
     // ---- cli units
     /// The original program and any leading arguments.
@@ -95,6 +97,34 @@ pub const Unit = struct {
     }
 };
 
+/// Characters no Windows path can hold.
+const illegal_in_paths = "<>\"|?*";
+
+fn without(a: Allocator, text: []const u8, drop: []const u8) []const u8 {
+    const out = a.dupe(u8, text) catch return text;
+    var n: usize = 0;
+    for (text) |ch| if (std.mem.indexOfScalar(u8, drop, ch) == null) {
+        out[n] = ch;
+        n += 1;
+    };
+    return out[0..n];
+}
+
+/// The directory of a unit named after a function: Ruby's `valid?` is not a
+/// legal one on Windows.
+pub fn directoryName(a: Allocator, function: []const u8) []const u8 {
+    const name = without(a, function, illegal_in_paths ++ ":/\\");
+    return if (name.len == 0) "unit" else name;
+}
+
+test "unit directories for names with punctuation" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("valid", directoryName(arena.allocator(), "valid?"));
+    try std.testing.expectEqualStrings("Get-Slug", directoryName(arena.allocator(), "Get-Slug"));
+    try std.testing.expectEqualStrings("unit", directoryName(arena.allocator(), "?"));
+}
+
 pub fn exists(c: *cli.Ctx, p: []const u8) bool {
     Io.Dir.cwd().access(c.io, p, .{}) catch return false;
     return true;
@@ -103,7 +133,9 @@ pub fn exists(c: *cli.Ctx, p: []const u8) bool {
 /// Resolves a unit argument: a unit directory, a path to unit.json, or a
 /// unit name inside the configured units directory.
 pub fn load(c: *cli.Ctx, arg: ?[]const u8) cli.Reported!Unit {
-    const given = arg orelse return c.fail("missing <unit> argument (a unit directory or name)", .{});
+    const typed = arg orelse return c.fail("missing <unit> argument (a unit directory or name)", .{});
+    // `init text.rb valid?` made the unit `valid`: accept both names.
+    const given = without(c.arena, typed, illegal_in_paths);
     var dir = c.abs(given) catch return c.fail("out of memory", .{});
     if (std.mem.eql(u8, std.fs.path.basename(dir), manifest_name)) dir = std.fs.path.dirname(dir) orelse dir;
     var manifest_path = std.fs.path.join(c.arena, &.{ dir, manifest_name }) catch return c.fail("out of memory", .{});

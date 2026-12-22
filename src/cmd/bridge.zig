@@ -202,7 +202,7 @@ fn paramList(a: std.mem.Allocator, params: []const lang.Param) ![]const u8 {
 fn tsType(t: lang.ParamType) []const u8 {
     return switch (t) {
         .number, .int => "number",
-        .string => "string",
+        .string, .char => "string",
         .bool => "boolean",
         .number_array, .int_array => "number[]",
         .string_array => "string[]",
@@ -372,7 +372,7 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
         unit_mod.Optimize.parse(v) orelse return c.fail("--optimize must be debug, safe, fast or small (got '{s}')", .{v})
     else
         .fast;
-    const js = !u.isCli() and runtime.adapterOf(u).bridge == .node;
+    const js = !u.isCli() and try runtime.requireBridge(c, u, "bridge") == .node;
     const targets: []const Platform = if (args.get("targets")) |t| parseTargets(c.arena, t) catch |err| switch (err) {
         error.UnknownTarget => {
             c.hint("platforms: all, linux-x64, linux-arm64, darwin-x64, darwin-arm64, win32-x64, win32-arm64", .{});
@@ -435,7 +435,7 @@ pub fn buildAndVerify(c: *cli.Ctx, u: unit_mod.Unit, o: BuildOptions) cli.Report
         return c.fail("src/port.zig still has the {s} marker", .{unit_mod.todo_marker});
     }
     const mode = o.mode;
-    const js = runtime.adapterOf(u).bridge == .node;
+    const js = try runtime.requireBridge(c, u, "bridge") == .node;
 
     try unit_mod.refreshRuntime(c, u);
     try writeFile(c, u.path(c.arena, "src/bridge.zig"), renderBridgeZig(c.arena, m.function) catch return c.fail("out of memory", .{}));

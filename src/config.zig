@@ -1,6 +1,6 @@
 //! `zig-anything.json`: optional project configuration, found by walking up
 //! from the directory a command operates on. Environment variables override
-//! runtime commands: ZIG_ANYTHING_NODE, ZIG_ANYTHING_PYTHON, ZIG.
+//! language commands: ZIG_ANYTHING_NODE, ZIG_ANYTHING_RUSTC, ... and ZIG.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -11,6 +11,12 @@ const Allocator = std.mem.Allocator;
 pub const file_name = "zig-anything.json";
 
 const default_python: []const []const u8 = if (builtin.os.tag == .windows) &.{"python"} else &.{"python3"};
+const default_powershell: []const []const u8 = if (builtin.os.tag == .windows) &.{"powershell"} else &.{"pwsh"};
+
+/// Config fields that hold a command, each overridden by ZIG_ANYTHING_<NAME>.
+pub const command_fields = [_][]const u8{
+    "node", "python", "rustc", "ruby", "java", "javac", "cc", "php", "dotnet", "kotlinc", "powershell", "swiftc",
+};
 
 pub const Config = struct {
     /// Where `init` creates port units, relative to the config file.
@@ -19,6 +25,29 @@ pub const Config = struct {
     node: []const []const u8 = &.{"node"},
     /// Command (and leading arguments) used to run Python.
     python: []const []const u8 = default_python,
+    /// Rust compiler (rustc accepts more flags here, e.g. "--extern").
+    rustc: []const []const u8 = &.{"rustc"},
+    /// Command used to run Ruby.
+    ruby: []const []const u8 = &.{"ruby"},
+    /// Java virtual machine, for Java and Kotlin.
+    java: []const []const u8 = &.{"java"},
+    /// Java compiler, for Java and for the recorder of Kotlin.
+    javac: []const []const u8 = &.{"javac"},
+    /// C compiler (GCC or Clang flags); empty means `zig cc`.
+    cc: []const []const u8 = &.{},
+    /// Command used to run PHP.
+    php: []const []const u8 = &.{"php"},
+    /// .NET SDK command, for C#.
+    dotnet: []const []const u8 = &.{"dotnet"},
+    /// Kotlin/JVM compiler.
+    kotlinc: []const []const u8 = &.{"kotlinc"},
+    /// Command used to run PowerShell.
+    powershell: []const []const u8 = default_powershell,
+    /// Swift compiler.
+    swiftc: []const []const u8 = &.{"swiftc"},
+    /// Extra source files compiled with a C, C#, Java, Kotlin or Swift
+    /// original, relative to the config file.
+    sources: []const []const u8 = &.{},
     /// The Zig compiler used to build port units.
     zig: []const u8 = "zig",
     /// Random cases generated on top of edge cases by `record`.
@@ -79,7 +108,13 @@ pub fn parse(a: Allocator, text: []const u8) !Config {
     return std.json.parseFromSliceLeaky(Config, a, text, .{ .allocate = .alloc_always });
 }
 
-fn splitCommand(a: Allocator, s: []const u8) []const []const u8 {
+/// `s` is a program with arguments, or the path of a program, which may
+/// contain spaces.
+fn splitCommand(c: *cli.Ctx, s: []const u8) []const []const u8 {
+    const a = c.arena;
+    if (std.fs.path.isAbsolute(s)) {
+        if (Io.Dir.cwd().access(c.io, s, .{})) return a.dupe([]const u8, &.{s}) catch &.{} else |_| {}
+    }
     var parts: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeAny(u8, s, " \t");
     while (it.next()) |p| parts.append(a, p) catch return &.{s};
@@ -88,12 +123,16 @@ fn splitCommand(a: Allocator, s: []const u8) []const []const u8 {
 
 fn applyEnv(c: *cli.Ctx, cfg_in: Config) Config {
     var cfg = cfg_in;
-    if (c.env.get("ZIG_ANYTHING_NODE")) |v| if (v.len > 0) {
-        cfg.node = splitCommand(c.arena, v);
-    };
-    if (c.env.get("ZIG_ANYTHING_PYTHON")) |v| if (v.len > 0) {
-        cfg.python = splitCommand(c.arena, v);
-    };
+    inline for (command_fields) |name| {
+        const variable = comptime blk: {
+            var upper: [name.len]u8 = undefined;
+            _ = std.ascii.upperString(&upper, name);
+            break :blk "ZIG_ANYTHING_" ++ upper;
+        };
+        if (c.env.get(variable)) |v| if (v.len > 0) {
+            @field(cfg, name) = splitCommand(c, v);
+        };
+    }
     if (c.env.get("ZIG")) |v| if (v.len > 0) {
         cfg.zig = v;
     };

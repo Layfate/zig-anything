@@ -16,7 +16,7 @@ zig-anything is a single Zig executable with no dependencies outside the standar
 profile ─► plan ─► init ─► record ◄─ fuzz ─► (edit port.zig) ─► diff ─► gate ─► bridge ─► integrate
                              │                                  │                  │          │
                              ▼                                  ▼                  ▼          ▼
-                 node/python recorder                 zig build (cached)    port.node /   source rewritten,
+                 original + recorder                  zig build (cached)    port.node /   source rewritten,
                  (sandbox, effects)                   harness, sharded      port.wasm /   cases replayed
                              │                                  │           port.dll      through it,
                              ▼                                  ▼                         rollback on failure
@@ -25,7 +25,9 @@ profile ─► plan ─► init ─► record ◄─ fuzz ─► (edit port.zig)
 
 ## Language adapters
 
-Everything that differs between source languages lives behind one table, `adapter.zig`. Each language has one file in `src/adapters/` that fills in an `Adapter`: the runtime command, the embedded recorder script, environment variables, the scanner, whether functions must be exported, which bridge it uses, how to turn on the sandbox, and whether all of its numbers are IEEE doubles. Commands ask the adapter and never branch on the language.
+Everything that differs between source languages lives behind one table, `adapter.zig`. Each language has one file in `src/adapters/` that fills in an `Adapter`: the runtime command, the embedded recorder script, environment variables, the scanner, whether functions must be exported, which bridge it uses, how to turn on the sandbox, whether all of its numbers are IEEE doubles, and which optional parts (coverage, sandbox, bridge) exist. Commands ask the adapter, never branch on the language, and refuse what an adapter does not have.
+
+Compiled languages (`adapters/compiled.zig`) also provide `launch`. It compiles the original together with the recorder into `<unit>/.za/original/` and returns the command that runs the result. This happens once per zig-anything process and is never cached across them, because a compiler may read files zig-anything does not know about. Java, Kotlin and C# recorders find the function by reflection. Rust, C and Swift have none, so `adapters/calls.zig` generates one typed call from the manifest and appends it to the recorder.
 
 Adding a language means a `Language` tag in `lang.zig`, a file in `src/adapters/`, a recorder in `src/assets/` that speaks the protocol below, and one line in `adapter.forLanguage`.
 
@@ -43,10 +45,15 @@ Adding a language means a `Language` tag in `lang.zig`, a file in `src/adapters/
 | --- | --- |
 | `ZA_EFFECTS=1` | also record the arguments after the call (`"mut"`) and what the function printed (`"out"`) |
 | `ZA_SANDBOX=1`, `ZA_WRITABLE=<dir>` | block file writes outside `<dir>`, subprocesses and network access while user code runs |
+| `ZA_START=<n>` | skip the first `n` cases and append to the output (recorders that survive a crash of the original) |
+| `ZA_PARAM_TYPES=<a;b>` | the declared parameter types, which choose an overload in Java and C# |
 | `ZA_COVER_LINES=<file>` | `cover` mode: also write line coverage of the reached functions to `<file>` |
 
 - `assets/record.mjs` (Node) imports the module (ESM first, then `require` for CommonJS), calls the export once per case (awaiting promises), and writes `{"ok": value}` or `{"err": name, "msg": message}` per line to an output file, never to stdout. The sandbox is Node's permission model (`--permission`, reads allowed, writes only to the unit's scratch directory, no child processes, workers or addons) plus a recorder-level block on network modules.
 - `assets/record.py` loads the file with `importlib`, redirects `sys.stdout` while user code runs, and records return values or exception class names. Coroutines are run to completion on one event loop kept for the recording. `PYTHONHASHSEED=0` makes set and dict ordering stable. The sandbox is a `sys.addaudithook` hook that raises on file writes, subprocesses and sockets.
+- `assets/record.rb`, `record.php` and `record.ps1` load the script and call the function by name. `assets/ZaRecord.java` (Java and Kotlin), `ZaRecord.cs`, `record.rs`, `record.c` and `record.swift` are compiled with the original.
+
+**Crashes of the original.** The recorders added for these languages flush one line per case. When the process ends in the middle, because of a trap, `abort()`, `exit` or a segmentation fault, `runtime.zig` writes `{"err":"Crash"}` for the case that was running and starts the recorder again at the next one with `ZA_START`. A recorder that fails by itself (the file does not load, the function is missing) exits with code 86, so its own failure is never taken for a crash of the function.
 
 Both sandboxes guard against accidents in code you trust. They are not a security boundary for hostile code.
 
@@ -80,10 +87,12 @@ In `bench` mode the harness decodes all arguments up front, runs one untimed war
 
 ## Scanning and type inference
 
-`scan.zig` contains two scanners:
+There are four scanners, in `scan.zig` (the first two), `scan_typed.zig` and `scan_script.zig`:
 
 - **JS/TS:** a tokenizer that understands strings, template literals (including nested `${}`), comments, and regex literals (decided by the previous token). A pass over top-level tokens then recognizes function declarations, `const f = (…) =>`, `const f = function`, `export { a as b }`, `export default`, `module.exports = {…}`, and `exports.f = …`. TypeScript overload signatures, which have no body, are skipped.
 - **Python:** a line scanner that tracks bracket depth and triple-quoted strings, then finds column-0 `def` and `async def`, including multi-line signatures.
+- **Rust, C, Java, Kotlin, C#, Swift and PHP:** one brace-matching tokenizer with a set of literal and comment rules per language, and a small declaration parser and type table for each.
+- **Ruby and PowerShell:** Ruby reads lines and pairs `def` with the `end` at the same indentation; PowerShell skips its strings and comments by character and reads `param(...)`.
 
 Types are resolved in priority order: annotation, then default value literal, then usage in the body, then parameter name.
 
@@ -91,7 +100,7 @@ Types are resolved in priority order: annotation, then default value literal, th
 
 `plan` scans a project and estimates each top-level function's body as the text up to the next top-level function. In that text it finds plain calls (`name(`, not `x.name(` or definitions) to other project functions: same-file names first, otherwise a name unique among the files of the same language that the caller's file mentions by module name. Calls inside a cycle are ignored, so mutually recursive functions share a wave. The wave of a function is the longest call chain below it, so porting in wave order means every function's callees are already ported and bridged.
 
-Each function gets a readiness: `blocked` (async or variadic, so not a function unit as written), `review` (untyped parameters, or bodies that do I/O, read the clock, use randomness, `this`/`self`, or globals), or `ready`. Steps are ordered by wave, then by time from a `profile --json` file when given, then readiness, then size. Existing units contribute their state and the next command.
+Each function gets a readiness: `blocked` (async, variadic, or a form the recorder cannot call, so not a function unit as written), `review` (untyped parameters, or bodies that do I/O, read the clock, use randomness, `this`/`self`, or globals), or `ready`. Steps are ordered by wave, then by time from a `profile --json` file when given, then readiness, then size. Existing units contribute their state and the next command.
 
 ## Building
 
@@ -139,6 +148,6 @@ Every user-facing failure goes through `Ctx.fail`, which prints `error: …` (wi
 ## Testing
 
 - `zig build test`: unit tests in every module (scanners, generator, comparison, flag parsing, config, manifest rendering, planning, source rewriting, MCP argument mapping and output compaction, agent configuration merging) and in the unit runtimes `rt.zig` and `napi.zig`.
-- `zig build e2e`: `tests/e2e.zig` drives the real binary through complete JavaScript, TypeScript and Python workflows. It also covers side effects, both bridge backends (including mutation and typed arrays), the sandbox, reproducibility checks, fuzzing, planning, integration and rollback, regressions (wrong port, crashing port, compile error), error messages, JSON output, the MCP protocol, agent setup, and the gate of every committed example.
+- `zig build e2e`: `tests/e2e.zig` drives the real binary through complete workflows in every source language. The groups (one per language, and seven for the rest) share nothing and run in parallel. They also cover side effects, both bridge backends (including mutation and typed arrays), the sandbox, reproducibility checks, fuzzing, planning, integration and rollback, regressions (wrong port, crashing port, compile error), error messages, JSON output, the MCP protocol, agent setup, and the gate of every committed example.
 - `zig build microbench`: throughput of the tool's hot paths.
 - `python bench/e2e.py --baseline <ref>`: end-to-end timing of the workflow against an earlier release, and per-call bridge cost.

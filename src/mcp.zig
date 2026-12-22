@@ -99,7 +99,7 @@ const tools = [_]Tool{
         unit_arg,
         .{ .prop = "runs", .flag = "--runs", .kind = .number, .help = "Measured runs per side" },
     } },
-    .{ .name = "zig_anything_bridge", .command = "bridge", .description = "Make a finished port callable from the original code (native Node addon or CPython extension, plus a portable fallback) and replay every case through it.", .args = &.{
+    .{ .name = "zig_anything_bridge", .command = "bridge", .description = "Make a finished JS/TS/Python port callable from the original code (native Node addon or CPython extension, plus a portable fallback) and replay every case through it.", .args = &.{
         unit_arg,
         .{ .prop = "no_native", .flag = "--no-native", .kind = .boolean, .help = "Portable binding only (WebAssembly or ctypes)" },
         .{ .prop = "targets", .flag = "--targets", .help = "Also cross-compile: all, or e.g. \"linux-x64,darwin-arm64\"" },
@@ -337,7 +337,7 @@ pub fn serve(c: *cli.Ctx, version: []const u8) !u8 {
             try jsonx.writeString(w, proto);
             try w.writeAll(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"zig-anything\",\"version\":");
             try jsonx.writeString(w, version);
-            try w.writeAll("},\"instructions\":\"Port JS/TS/Python functions to Zig one at a time, in the order plan gives: init, record (coverage shows unexercised lines; fuzz finds more inputs), write src/port.zig, diff until every case matches, gate, then bridge and integrate. Results are compact; pass verbose: true for full output.\"}}\n");
+            try w.writeAll("},\"instructions\":\"Port functions (JS, TS, Python, Rust, C, Java, Kotlin, C#, Swift, Ruby, PHP, PowerShell) to Zig one at a time, in the order plan gives: init, record (coverage shows unexercised lines; fuzz finds more inputs), write src/port.zig, diff until every case matches, gate, then bridge and integrate (JS/TS/Python only). Results are compact; pass verbose: true for full output.\"}}\n");
             try w.flush();
         } else if (std.mem.eql(u8, method, "ping")) {
             try writeResponseStart(w, req_id);

@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- **Nine more source languages for function units:** Rust, C, Java, Kotlin, C#, Swift, Ruby, PHP and PowerShell. `scan`, `plan`, `init`, `record`, `diff`, `bench` and `gate` (with `--check-original`) work for all of them; `coverage` and `fuzz` also for Ruby. `bridge`, `integrate`, `profile` and `--sandbox` remain JavaScript, TypeScript and Python only and refuse other languages with a message. See [Languages](docs/GUIDE.md#languages).
+- A call that ends the original's process (a trap, `abort()`, `exit`, a segmentation fault) is recorded as the error `Crash` in the new languages, and recording continues with the next case.
+- `"sources"` in `zig-anything.json` lists files to compile together with a C, C#, Java, Kotlin or Swift original. Each language's command can be set in the config or with `ZIG_ANYTHING_<COMMAND>`.
+- Strings that are not valid UTF-8 are recorded and compared as `{"$bytes":[...]}`.
+- `zig build e2e -De2e=<groups>` runs some of the end-to-end tests. The groups run in parallel.
+
+### Changed
+
+- `init` names the unit's directory without characters Windows does not allow (`valid?` becomes `zig-port/valid`).
+
+### Fixed
+
+- A unit name with a character Windows does not allow in paths no longer crashes the command.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

@@ -16,7 +16,7 @@ case 22: different value
 *That mismatch is real: the first Zig port counted bytes, but JavaScript counts UTF-16 code units. The recording caught it.*
 
 - **One static binary**, about 0.75–1.1 MB, with no runtime dependencies. Written in Zig with only the standard library. Installable with npm or pip.
-- **Language-agnostic replay.** The original runs in its own runtime (Node or Python) through a small embedded recorder. The port runs as a native Zig harness. Results meet as JSON lines.
+- **Language-agnostic replay.** The original runs in its own language, one of [twelve](#languages), through a small embedded recorder. The port runs as a native Zig harness. Results meet as JSON lines.
 - **Semantic comparison.** `1`, `1.0` and `1e0` are equal, object key order is ignored, and NaN/±Infinity survive the round trip. Thrown errors match returned Zig errors. Optionally, argument mutation and printed output are compared too.
 - **Whole-project migrations.** `plan` orders a project's functions (callees first, hot code first), `coverage` shows which lines of the original no recorded case executes, `fuzz` finds inputs the recording missed, and `integrate` switches callers to a proven port (ES modules, CommonJS, TypeScript, Python; sync or async) with verification and automatic rollback.
 - **Fast native bridge.** A finished port is callable from Node through a Node-API addon (TypedArrays without copying, WebAssembly fallback) and from Python through a CPython extension (numpy arrays and other buffers without copying, `ctypes` fallback), cross-compiled for every platform from one machine.
@@ -30,6 +30,7 @@ case 22: different value
 - [Quick start](#quick-start)
 - [Commands](#commands)
 - [How it works](#how-it-works)
+- [Languages](#languages)
 - [Migrating a whole project](#migrating-a-whole-project)
 - [Calling the port from your code](#calling-the-port-from-your-code)
 - [Porting whole programs](#porting-whole-programs)
@@ -117,6 +118,7 @@ zig build -Doptimize=fast
 | recording JavaScript | Node.js 22.6+ |
 | recording TypeScript | Node.js 23.6+ (native type stripping), or a loader configured in [`node`](#configuration) |
 | recording Python | Python 3.8+ |
+| recording other languages | see [Languages](#languages) |
 
 ## Quick start
 
@@ -206,7 +208,7 @@ Every command has `--help`. Typos in commands and flags get suggestions.
 ```text
              ┌──────────── record ────────────┐            ┌──────────── diff ─────────────┐
  inputs.jsonl ─┐                               │            │                               │
- generated   ──┼─► args ─► node/python recorder ─► cases.jsonl ─► zig harness ─► port.zig     │
+ generated   ──┼─► args ─► original + recorder  ─► cases.jsonl ─► zig harness ─► port.zig     │
  edge cases  ──┘          (embedded script)    │   (args +  │   (generic,      (your code)  │
                                                │   expected)│    comptime)                  │
              └─────────────────────────────────┘            └──► semantic compare ─► report ┘
@@ -234,22 +236,58 @@ zig-port/fuzzyScore/
 
 Every parameter is driven through its whole pool while the others hold typical values. Then seeded random combinations are added. Recordings are reproducible: the same seed gives the same `cases.jsonl` byte for byte, and an unchanged recording is not rewritten.
 
-**Type inference.** Parameter types come from TypeScript annotations, Python annotations and default values. When those are missing, they come from how the body uses the parameter: `x.toLowerCase()` means a string, `x * 2` or `Math.min(x, …)` a number, `range(n)` or `n // 2` an int. Parameter names are the last resort (`isEnabled` → bool, `count` → int). Inference only shapes the generated inputs and the stub signature, and you can override both.
+**Type inference.** Parameter types come from annotations and declarations (also YARD and PHPDoc comments) and default values. When those are missing, they come from how the body uses the parameter: `x.toLowerCase()` means a string, `x * 2` or `Math.min(x, …)` a number, `range(n)` or `n // 2` an int. Parameter names are the last resort (`isEnabled` → bool, `count` → int). Inference only shapes the generated inputs and the stub signature, and you can override both.
 
 **Comparison rules** (`diff`):
 
 | Situation | Result |
 | --- | --- |
-| both returned values | match if semantically equal: numbers by value (`--tolerance` for floats), objects ignoring key order, arrays element by element. JavaScript integers compare as doubles (as JavaScript stores them); Python integers compare exactly |
+| both returned values | match if semantically equal: numbers by value (`--tolerance` for floats), objects ignoring key order, arrays element by element. JavaScript integers compare as doubles (as JavaScript stores them); integers of every other language compare exactly |
 | original threw, port returned an error | match (`--strict-errors` also requires equal names, e.g. `error.RangeError` for a `RangeError`) |
 | one threw, the other did not | mismatch |
 | recorded with `--effects` | the arguments after the call and the printed output must match too |
 | port crashed or hung | mismatch on that case; the harness restarts after it and the remaining cases still run |
+| the original ended its process (a trap, `abort()`, `exit`, a segmentation fault) | recorded as the error `Crash`: the port must return an error. JavaScript and Python originals must not do this |
 | result flaky across the two recording runs | skipped and reported |
 
-**Value encoding.** Results travel as JSON. Non-finite floats are written as `{"$num":"NaN"}`, `{"$num":"Infinity"}` or `{"$num":"-Infinity"}`. `undefined` becomes `null`. `Map` and `Set` become objects and arrays, `Date` an ISO string, and Python tuples become arrays. Values JSON cannot carry (functions, symbols, BigInt) are flagged by `record`.
+**Value encoding.** Results travel as JSON. Non-finite floats are written as `{"$num":"NaN"}`, `{"$num":"Infinity"}` or `{"$num":"-Infinity"}`. `undefined` becomes `null`. `Map` and `Set` become objects and arrays, `Date` an ISO string, and Python tuples become arrays. Strings that are not valid Unicode (bytes from C or PHP, half a surrogate pair from Java or C#) become `{"$bytes":[...]}`, and a port that returns the same bytes matches. Values JSON cannot carry (functions, symbols, BigInt) are flagged by `record`.
 
 More detail is in [docs/ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Languages
+
+`scan`, `plan`, `init`, `record` (with `--check`, `--effects` for changed arguments, and `--jobs`), `diff`, `bench` and `gate` (with `--check-original`) work for functions in all of these. "Printed output" says whether `--effects` also records what the function prints; where it does not, `record` warns.
+
+| Language | Files | Needs | Which functions | Printed output |
+| --- | --- | --- | --- | --- |
+| JavaScript, TypeScript | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` | Node.js 22.6+ / 23.6+ | exported functions | yes |
+| Python | `.py` | Python 3.8+ | top-level `def` and `async def` | yes |
+| Ruby | `.rb` | Ruby | top-level methods, `def self.x`, `module_function` | yes |
+| PHP | `.php` | PHP | top-level functions | yes |
+| PowerShell | `.ps1` `.psm1` | Windows PowerShell 5.1 or PowerShell 7 | top-level functions | no |
+| Java | `.java` | JDK 11+ | static methods, private ones too | yes |
+| Kotlin | `.kt` | `kotlinc` and a JDK 11+ | top-level functions, private ones too | yes |
+| C# | `.cs` | .NET SDK | static methods, private ones too, `async` | yes |
+| Rust | `.rs` | `rustc` | top-level `pub fn` | no |
+| C | `.c` | nothing (`zig cc`) or your compiler in `cc` | functions, `static` ones too | no |
+| Swift | `.swift` | `swiftc` | top-level functions, not `private` | no |
+
+Tested with Ruby 4.0, PHP 8.2, Windows PowerShell 5.1, PowerShell 7.7, JDK 21, Kotlin 2.5, .NET 10, Rust 1.100 and Swift 6.4. Older versions may work.
+
+**Not available outside JavaScript, TypeScript and Python:** `bridge`, `integrate`, `profile` and `record --sandbox`. `coverage`, `fuzz` and `gate --min-coverage` also work for Ruby. These commands refuse the other languages with a message; nothing is skipped silently. A finished port is plain Zig: export it with a C ABI and call it the way the language calls C.
+
+**Compiled languages.** The original is compiled with its recorder into `<unit>/.za/original/`, once per command, so `record` never sees an outdated build. The source file is compiled by itself, not by your project's build system:
+
+- Java finds other classes of the same source tree by itself. For C, C#, Kotlin and Swift (and Java files elsewhere), list the files it needs in [`"sources"`](#configuration).
+- Rust compiles the file as a crate: `mod` files next to it work; `crate::` paths into the rest of your project and external crates do not, unless you add flags to `"rustc"` (such as `["rustc", "--extern", "name=path.rlib"]`).
+- C includes work relative to the file. Add include paths, defines and libraries to `"cc"`, such as `["gcc", "-Iinclude", "-lz"]`.
+- Swift functions in `main.swift` and C# functions in a file with top-level statements cannot be recorded, because those files are programs.
+
+**Types.** Inputs are generated for numbers of every width (within their range), strings, characters, booleans and arrays or lists of numbers and strings. A parameter of any other type needs [`inputs.jsonl`](#how-it-works); in Rust, C and Swift, a type that cannot be built from JSON needs a wrapper function. `scan` marks generic, variadic and other functions a recorder cannot call with `[needs a wrapper]`, and `init` says why. When a Java or C# method is overloaded, the parameters' `native` types in `unit.json` choose the overload (`type` shapes the generated inputs).
+
+**In C**, `init` recognizes a pointer followed by a length (`const double *xs, size_t n`) as an array and passes both; the port gets one slice. Memory a function returns is not freed, because C does not say who owns it, so a long `bench` of an allocating function uses a lot of memory.
+
+**Errors.** Exceptions, thrown Swift errors, PowerShell errors, Rust `Err` values and Rust panics are recorded as errors, and the port returns a Zig error for them. A call that ends the whole process is recorded as `Crash`, and recording continues with the next case.
 
 ## Migrating a whole project
 
@@ -383,6 +421,7 @@ Configuration is optional. zig-anything looks for a `zig-anything.json` in the c
   "units_dir": "zig-port",
   "node": ["node"],
   "python": ["python3"],
+  "sources": [],
   "zig": "zig",
   "samples": 64,
   "seed": 1,
@@ -402,6 +441,9 @@ Configuration is optional. zig-anything looks for a `zig-anything.json` in the c
 | --- | --- |
 | `units_dir` | where `init` puts units, relative to the config file |
 | `node`, `python` | command plus leading arguments used to run the original, e.g. `["node", "--import", "tsx"]` for TypeScript that needs a loader |
+| `ruby`, `php`, `powershell`, `java`, `dotnet` | the same for those languages (`java` also runs Kotlin) |
+| `rustc`, `javac`, `kotlinc`, `swiftc`, `cc` | compilers plus leading arguments; an empty `cc` means `zig cc` |
+| `sources` | files compiled together with a C, C#, Java, Kotlin or Swift original, relative to the config file; files of other languages are ignored |
 | `zig` | compiler used to build units |
 | `samples`, `seed`, `max_cases` | case generation |
 | `timeout` | seconds before any child process is stopped |
@@ -412,7 +454,7 @@ Configuration is optional. zig-anything looks for a `zig-anything.json` in the c
 | `min_coverage` | default for `gate --min-coverage` (0 = no requirement) |
 | `env` | extra environment variables for the original, e.g. a fixed `TZ` |
 
-Environment overrides: `ZIG_ANYTHING_NODE`, `ZIG_ANYTHING_PYTHON`, `ZIG`, `NO_COLOR`. Run `zig-anything help config` to see the defaults for your platform.
+Environment overrides: `ZIG_ANYTHING_` plus the name of a command field (`ZIG_ANYTHING_NODE`, `ZIG_ANYTHING_RUSTC`, …) for a path or a command with arguments, `ZIG`, `NO_COLOR`. Run `zig-anything help config` to see the defaults for your platform.
 
 ## MCP server
 
@@ -472,7 +514,7 @@ Zig has not reached 1.0, and each minor release can break existing code. zig-any
 
 zig-anything is honest about what it can and cannot check:
 
-- **Languages:** JavaScript, TypeScript and Python sources. The scanners are lightweight tokenizers, not full parsers. They handle the declaration forms in common use (functions, arrow functions, `export` lists, CommonJS exports, TS overloads, Python annotations and multi-line signatures).
+- **Languages:** twelve, with [different levels of support](#languages). The scanners are lightweight tokenizers, not full parsers. They handle the declaration forms in common use (for example arrow functions, `export` lists, TS overloads, Python annotations and multi-line signatures).
 - **Units are functions or whole programs.** A function unit is one top-level function with JSON-representable inputs and outputs; classes, closures, generators, callbacks and functions that mutate shared state need a wrapper function. A program unit compares stdout, stderr and exit codes, not files the program writes.
 - **Side effects are recorded only on request.** By default, only return values and thrown errors are compared. `record --effects` also records argument mutation and printed output. Writes to files, the network or a database are never compared. `record --sandbox` blocks them during recording, and those cases record the blocked error. The sandbox (Node's permission model, a Python audit hook) guards against accidents in code you trust, not against hostile code.
 - **Coverage is only as good as the inputs.** Generated cases find many edge cases, `coverage` shows the lines no case executes and `fuzz` finds inputs that reach new code, but meaningful inputs for domain logic belong in `inputs.jsonl` (see [examples/fuzzy-js](../examples/fuzzy-js)). A passing gate means "equal on every recorded case", not "proven equal", and 100% line coverage does not mean every path or value was tried.
@@ -482,7 +524,7 @@ zig-anything is honest about what it can and cannot check:
 - **Native modules are verified only where `bridge` runs.** `--targets` cross-compiles them for other platforms, but those builds are not replayed against the recording until `bridge` runs there. Without a build for the platform, the bindings fall back to WebAssembly or `ctypes`. The CPython extension needs the default (GIL) build of CPython; free-threaded builds use `ctypes`.
 - **`plan` estimates call graphs from text.** It finds plain calls between top-level functions, not calls through methods, callbacks or dynamic dispatch, so treat its order as a strong suggestion.
 - **`integrate` rewrites ES modules, CommonJS, TypeScript and Python**, for sync and async functions. It rewrites only the function's definition. Code that reaches the original through other means (a re-export under another name, `module.__dict__`) keeps the original.
-- **Not supported:** comparing file, network or database effects of function units, whole HTTP servers, and source languages other than JavaScript, TypeScript and Python for function units.
+- **Not supported:** comparing file, network or database effects of function units, whole HTTP servers, and function units in languages outside the [table](#languages) (program units work with any language).
 
 ## Building from source
 
@@ -492,7 +534,7 @@ zig build -Doptimize=fast       # optimized for speed
 zig build -Doptimize=small      # optimized for size
 zig build -Doptimize=safe       # optimized, with safety checks kept
 zig build test                  # unit tests
-zig build e2e                   # end-to-end tests (needs node, python, zig)
+zig build e2e                   # end-to-end tests (needs node, python, zig; other languages are skipped when missing)
 zig build microbench            # micro benchmarks of the tool's hot paths
 zig build release               # size-optimized binaries for all six targets
 python packaging/build.py --version X.Y.Z   # npm package and wheels from the release binaries
@@ -508,11 +550,13 @@ src/
 ├── config.zig      zig-anything.json
 ├── adapter.zig     the language adapter table; one file per language in adapters/
 ├── scan.zig        JS/TS/Python function scanners and type inference
+├── scan_typed.zig  scanners for Rust, C, Java, Kotlin, C#, Swift and PHP
+├── scan_script.zig scanners for Ruby and PowerShell
 ├── gen.zig         edge-case and random input generation
 ├── mutate.zig      structure-aware input mutation for fuzz
 ├── unit.zig        unit manifest, scaffolding, cached builds
 ├── cases.zig       cases.jsonl
-├── runtime.zig     running the original through node/python
+├── runtime.zig     running the original through its recorder
 ├── jsonx.zig       semantic JSON equality
 ├── hash.zig        SHA-256 content hashes (build cache, recordings, integration)
 ├── proc.zig        child processes, run concurrently

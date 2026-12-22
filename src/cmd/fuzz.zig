@@ -106,6 +106,7 @@ fn absorb(c: *cli.Ctx, seen: *std.AutoHashMapUnmanaged(u32, void), r: RunResult)
 pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     const u = try unit_mod.load(c, args.pos(0));
     if (u.isCli()) return c.fail("fuzz is for function units (program units have no coverage hook)", .{});
+    try runtime.requireCover(c, u);
     try integrate.refuseIfIntegrated(c, u, "fuzzing");
     const cfg = u.cfg.config;
     const rounds = try cli.parseInt(usize, c, args, "rounds", 20);

@@ -13,6 +13,7 @@ const json = std.json;
 const cli = @import("../cli.zig");
 const config = @import("../config.zig");
 const lang = @import("../lang.zig");
+const adapter = @import("../adapter.zig");
 const unit_mod = @import("../unit.zig");
 const scan_cmd = @import("scan.zig");
 const gate = @import("gate.zig");
@@ -85,10 +86,31 @@ fn calledNames(a: Allocator, body: []const u8) ![]const []const u8 {
             const method = p > 0 and body[p - 1] == '.';
             const before = std.mem.trimEnd(u8, body[0..p], " \t");
             const definition = std.mem.endsWith(u8, before, "function") or std.mem.endsWith(u8, before, "def") or
+                std.mem.endsWith(u8, before, "fn") or std.mem.endsWith(u8, before, "fun") or std.mem.endsWith(u8, before, "func") or
                 std.mem.endsWith(u8, before, "new") or std.mem.endsWith(u8, before, "class");
             if (!method and !definition) try out.append(a, name);
         }
         i = end;
+    }
+    return out.items;
+}
+
+/// The project functions that `body` names as whole words, after its first
+/// line (the definition).
+fn mentionedNames(a: Allocator, body: []const u8, nodes: []const Node) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const inner = body[std.mem.indexOfScalar(u8, body, '\n') orelse body.len ..];
+    for (nodes) |n| {
+        const name = n.function.name;
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, inner, at, name)) |i| {
+            at = i + name.len;
+            const before = inner[i - 1]; // inner starts with a newline
+            const after = if (at < inner.len) inner[at] else '\n';
+            if (isIdentChar(before) or isIdentChar(after) or before == '-' or before == '@' or before == ':' or after == '-') continue;
+            try out.append(a, name);
+            break;
+        }
     }
     return out.items;
 }
@@ -129,6 +151,114 @@ const py_signals = [_]Signal{
     .{ .needle = "self.", .note = "uses `self`" },
     .{ .needle = "input(", .note = "reads stdin" },
 };
+
+const rust_signals = [_]Signal{
+    .{ .needle = "std::fs", .note = "file I/O" },
+    .{ .needle = "File::", .note = "file I/O" },
+    .{ .needle = "println!", .note = "prints" },
+    .{ .needle = "Instant::now", .note = "reads the clock" },
+    .{ .needle = "SystemTime", .note = "reads the clock" },
+    .{ .needle = "rand::", .note = "random" },
+    .{ .needle = "static mut", .note = "writes globals" },
+    .{ .needle = "env::", .note = "reads process state" },
+    .{ .needle = "Command::new", .note = "runs programs" },
+};
+
+const c_signals = [_]Signal{
+    .{ .needle = "fopen(", .note = "file I/O" },
+    .{ .needle = "printf(", .note = "prints" },
+    .{ .needle = "puts(", .note = "prints" },
+    .{ .needle = "rand(", .note = "random" },
+    .{ .needle = "time(", .note = "reads the clock" },
+    .{ .needle = "getenv(", .note = "reads process state" },
+    .{ .needle = "scanf(", .note = "reads stdin" },
+    .{ .needle = "exit(", .note = "may end the process" },
+};
+
+/// Java, Kotlin and C#.
+const managed_signals = [_]Signal{
+    .{ .needle = "await ", .note = "awaits (async)" },
+    .{ .needle = "Files.", .note = "file I/O" },
+    .{ .needle = "File.", .note = "file I/O" },
+    .{ .needle = "File(", .note = "file I/O" },
+    .{ .needle = "System.out", .note = "prints (record with --effects)" },
+    .{ .needle = "Console.Write", .note = "prints (record with --effects)" },
+    .{ .needle = "println(", .note = "prints (record with --effects)" },
+    .{ .needle = "currentTimeMillis", .note = "reads the clock" },
+    .{ .needle = "nanoTime", .note = "reads the clock" },
+    .{ .needle = "LocalDate", .note = "reads the clock" },
+    .{ .needle = "DateTime.", .note = "reads the clock" },
+    .{ .needle = "Random", .note = "random" },
+    .{ .needle = "UUID.", .note = "random" },
+    .{ .needle = "Guid.New", .note = "random" },
+    .{ .needle = "System.getenv", .note = "reads process state" },
+    .{ .needle = "Environment.", .note = "reads process state" },
+    .{ .needle = "Http", .note = "network I/O" },
+};
+
+const ruby_signals = [_]Signal{
+    .{ .needle = "File.", .note = "file I/O" },
+    .{ .needle = "puts ", .note = "prints (record with --effects)" },
+    .{ .needle = "print ", .note = "prints (record with --effects)" },
+    .{ .needle = "Time.", .note = "reads the clock" },
+    .{ .needle = "rand", .note = "random" },
+    .{ .needle = "ENV[", .note = "reads process state" },
+    .{ .needle = "Net::HTTP", .note = "network I/O" },
+    .{ .needle = "system(", .note = "runs programs" },
+    .{ .needle = "gets", .note = "reads stdin" },
+    .{ .needle = "yield", .note = "calls a block, which is never passed" },
+};
+
+const php_signals = [_]Signal{
+    .{ .needle = "file_", .note = "file I/O" },
+    .{ .needle = "fopen(", .note = "file I/O" },
+    .{ .needle = "echo ", .note = "prints (record with --effects)" },
+    .{ .needle = "rand(", .note = "random" },
+    .{ .needle = "random_", .note = "random" },
+    .{ .needle = "time(", .note = "reads the clock" },
+    .{ .needle = "date(", .note = "reads the clock" },
+    .{ .needle = "$_", .note = "reads the request" },
+    .{ .needle = "global ", .note = "writes globals" },
+    .{ .needle = "curl_", .note = "network I/O" },
+    .{ .needle = "exec(", .note = "runs programs" },
+};
+
+const powershell_signals = [_]Signal{
+    .{ .needle = "Get-Content", .note = "file I/O" },
+    .{ .needle = "Set-Content", .note = "file I/O" },
+    .{ .needle = "Out-File", .note = "file I/O" },
+    .{ .needle = "-Item", .note = "file I/O" },
+    .{ .needle = "Get-Date", .note = "reads the clock" },
+    .{ .needle = "Get-Random", .note = "random" },
+    .{ .needle = "$env:", .note = "reads process state" },
+    .{ .needle = "Invoke-", .note = "runs programs or uses the network" },
+    .{ .needle = "Write-Host", .note = "prints" },
+    .{ .needle = "$global:", .note = "writes globals" },
+    .{ .needle = "$script:", .note = "uses script state" },
+};
+
+const swift_signals = [_]Signal{
+    .{ .needle = "FileManager", .note = "file I/O" },
+    .{ .needle = "print(", .note = "prints" },
+    .{ .needle = "Date(", .note = "reads the clock" },
+    .{ .needle = "random", .note = "random" },
+    .{ .needle = "URLSession", .note = "network I/O" },
+    .{ .needle = "ProcessInfo", .note = "reads process state" },
+};
+
+fn signalsFor(l: lang.Language) []const Signal {
+    return switch (l) {
+        .javascript, .typescript => &js_signals,
+        .python => &py_signals,
+        .rust => &rust_signals,
+        .c => &c_signals,
+        .java, .kotlin, .csharp => &managed_signals,
+        .ruby => &ruby_signals,
+        .php => &php_signals,
+        .powershell => &powershell_signals,
+        .swift => &swift_signals,
+    };
+}
 
 fn addNote(a: Allocator, notes: *std.ArrayList([]const u8), note: []const u8) !void {
     for (notes.items) |n| if (std.mem.eql(u8, n, note)) return;
@@ -183,7 +313,11 @@ pub fn analyze(a: Allocator, sources: []const Source, include_unexported: bool) 
     // an import would), so `range(` in Python never links to a TS `range`.
     for (nodes.items, body_of.items, 0..) |*node, body, i| {
         const caller_src = sources[node.file];
-        const names = try calledNames(a, body);
+        // Ruby and PowerShell call functions without parentheses.
+        const names = switch (caller_src.language) {
+            .ruby, .powershell => try mentionedNames(a, body, nodes.items),
+            else => try calledNames(a, body),
+        };
         var calls: std.ArrayList(usize) = .empty;
         for (names) |name| {
             if (std.mem.eql(u8, name, node.function.name)) continue; // recursion
@@ -232,7 +366,11 @@ pub fn analyze(a: Allocator, sources: []const Source, include_unexported: bool) 
         var untyped = false;
         for (f.params) |p| untyped = untyped or p.type == .any;
         if (untyped) try addNote(a, &notes, "untyped parameter (std.json.Value)");
-        const signals: []const Signal = if (sources[node.file].language == .python) &py_signals else &js_signals;
+        if (f.unsupported) |why| {
+            readiness = .blocked;
+            if (!f.is_async) try addNote(a, &notes, why);
+        }
+        const signals = signalsFor(sources[node.file].language);
         // Skip the signature line: parameter names are not uses.
         const nl = std.mem.indexOfScalar(u8, body, '\n') orelse body.len;
         const inner = body[nl..];
@@ -258,7 +396,7 @@ pub fn analyze(a: Allocator, sources: []const Source, include_unexported: bool) 
 }
 
 fn canImport(from: Source, to: Source) bool {
-    if ((from.language == .python) != (to.language == .python)) return false;
+    if (!from.language.interoperates(to.language)) return false;
     const base = std.fs.path.basename(to.path);
     const stem = base[0 .. std.mem.indexOfScalar(u8, base, '.') orelse base.len];
     return stem.len > 0 and std.mem.indexOf(u8, from.text, stem) != null;
@@ -347,11 +485,12 @@ fn lessStep(_: void, x: Step, y: Step) bool {
 }
 
 /// The command to run next for a step.
-fn nextCommand(a: Allocator, s: Step, file_rel: []const u8) []const u8 {
+fn nextCommand(a: Allocator, s: Step, language: lang.Language, file_rel: []const u8) []const u8 {
+    if (s.node.readiness == .blocked and s.node.function.unsupported != null) return "wrap it in a plain function, then scan again";
     if (s.node.readiness == .blocked) return "wrap it in a synchronous function, then scan again";
     if (s.unit) |u| {
         const st = u.status.state;
-        const cmd: []const u8 = if (std.mem.eql(u8, st, "passing")) "bridge" else if (std.mem.eql(u8, st, "unrecorded")) "record" else if (std.mem.eql(u8, st, "stub")) "record" else "diff";
+        const cmd: []const u8 = if (std.mem.eql(u8, st, "passing")) (if (adapter.forLanguage(language).bridge != null) "bridge" else "gate") else if (std.mem.eql(u8, st, "unrecorded")) "record" else if (std.mem.eql(u8, st, "stub")) "record" else "diff";
         if (std.mem.eql(u8, st, "stub")) return std.fmt.allocPrint(a, "write {s}/src/port.zig", .{u.status.dir}) catch "";
         return std.fmt.allocPrint(a, "zig-anything {s} {s}", .{ cmd, u.status.dir }) catch "";
     }
@@ -366,7 +505,7 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
         scan_cmd.collect(c, target, &files) catch |err| return c.fail("cannot scan {s}: {s}", .{ c.rel(target), @errorName(err) });
     } else if (scan_cmd.scanFile(c, target)) |r| {
         files.append(c.arena, r) catch return c.fail("out of memory", .{});
-    } else return c.fail("unsupported file type '{s}' (supported: .js .mjs .cjs .jsx .ts .mts .cts .tsx .py)", .{std.fs.path.extension(target)});
+    } else return c.fail("unsupported file type '{s}' (supported: " ++ lang.Language.extensions ++ ")", .{std.fs.path.extension(target)});
     std.mem.sort(scan_cmd.FileResult, files.items, {}, struct {
         fn lt(_: void, x: scan_cmd.FileResult, y: scan_cmd.FileResult) bool {
             return std.mem.lessThan(u8, x.path, y.path);
@@ -448,7 +587,7 @@ pub fn run(c: *cli.Ctx, args: cli.Parsed) !u8 {
     if (shown.len < steps.len) c.print("  ... and {d} more (--limit 0 shows all)\n", .{steps.len - shown.len});
     for (steps) |s| {
         if (s.done() or s.node.readiness == .blocked) continue;
-        c.print("\nnext: {s}\n", .{nextCommand(c.arena, s, c.rel(sources.items[s.node.file].path))});
+        c.print("\nnext: {s}\n", .{nextCommand(c.arena, s, sources.items[s.node.file].language, c.rel(sources.items[s.node.file].path))});
         break;
     }
     if (hot == null) c.hint("add timing with `zig-anything profile <script> --json > hot.json` and `--hot hot.json`", .{});
@@ -482,7 +621,7 @@ fn writeJson(c: *cli.Ctx, target: []const u8, sources: []const Source, nodes: []
             .calls = calls.items,
             .called_by = callers.items,
             .notes = node.notes,
-            .next = nextCommand(c.arena, s, file),
+            .next = nextCommand(c.arena, s, sources[node.file].language, file),
         }, .{}, w);
     }
     try w.writeAll("]}\n");
@@ -582,4 +721,28 @@ test "mutual recursion does not loop" {
     const nodes = try analyze(a, &.{js}, false);
     try std.testing.expectEqual(@as(usize, 2), nodes.len);
     try std.testing.expect(find(nodes, "isEven").wave <= 1 and find(nodes, "isOdd").wave <= 1);
+}
+
+test "calls without parentheses, and functions that need a wrapper" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ps = try testSource(a, "text.ps1", .powershell,
+        \\function Get-Slug([string]$Text) {
+        \\    Get-Words $Text | Join-String
+        \\}
+        \\function Get-Words([string]$Text) { $Text -split ' ' }
+        \\
+    );
+    const rs = try testSource(a, "text.rs", .rust,
+        \\pub fn pick<T: Copy>(xs: &[T]) -> T { xs[0] }
+        \\pub fn first(xs: &[f64]) -> f64 {
+        \\    pick(xs)
+        \\}
+        \\
+    );
+    const nodes = try analyze(a, &.{ ps, rs }, false);
+    try std.testing.expectEqual(@as(usize, 1), find(nodes, "Get-Slug").calls.len);
+    try std.testing.expectEqual(Readiness.blocked, find(nodes, "pick").readiness);
+    try std.testing.expectEqual(Readiness.review, find(nodes, "first").readiness);
 }

@@ -12,6 +12,12 @@ const release_targets = [_]std.Target.Query{
     .{ .cpu_arch = .aarch64, .os_tag = .windows },
 };
 
+const e2e_groups = [_][]const u8{
+    "units", "effects",    "integration", "coverage", "regressions", "mcp",   "examples",
+    "rust",  "c",          "java",        "kotlin",   "csharp",      "swift", "ruby",
+    "php",   "powershell",
+};
+
 fn makeExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, opts: *std.Build.Step.Options) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -79,12 +85,32 @@ pub fn build(b: *std.Build) void {
             .optimize = .debug,
         }),
     });
-    const run_e2e = b.addRunArtifact(e2e);
-    run_e2e.addArtifactArg(exe);
-    run_e2e.addDirectoryArg(b.path("tests/fixtures"));
-    run_e2e.addDirectoryArg(b.path("examples"));
-    run_e2e.has_side_effects = true;
-    b.step("e2e", "Run end-to-end tests (needs node and python on PATH)").dependOn(&run_e2e.step);
+    const e2e_step = b.step("e2e", "Run end-to-end tests (needs node and python on PATH; other languages are skipped when missing)");
+    const only = b.option([]const u8, "e2e", "End-to-end groups to run, comma-separated (default: all)");
+    // The groups are independent, so they run in parallel.
+    for (e2e_groups) |group| {
+        if (only) |list| {
+            var it = std.mem.tokenizeScalar(u8, list, ',');
+            while (it.next()) |name| {
+                if (std.mem.eql(u8, name, group)) break;
+            } else continue;
+        }
+        const run_e2e = b.addRunArtifact(e2e);
+        run_e2e.setName(b.fmt("e2e {s}", .{group}));
+        run_e2e.addArtifactArg(exe);
+        run_e2e.addDirectoryArg(b.path("tests/fixtures"));
+        run_e2e.addDirectoryArg(b.path("examples"));
+        run_e2e.addDirectoryArg(b.path("tests/langs"));
+        run_e2e.addArg(group);
+        run_e2e.has_side_effects = true;
+        // Every group compiles optimized Zig code and some run a JVM. The
+        // build runner starts only as many as fit into memory at this size.
+        run_e2e.step.max_rss = 4 * 1024 * 1024 * 1024;
+        // Captured, not inherited: groups that share the terminal would wait
+        // for each other.
+        run_e2e.expectExitCode(0);
+        e2e_step.dependOn(&run_e2e.step);
+    }
 
     // ---- micro benchmarks of the tool's own hot paths
     const micro = b.addExecutable(.{

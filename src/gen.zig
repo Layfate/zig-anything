@@ -51,6 +51,7 @@ fn edges(t: ParamType) []const []const u8 {
         .number_array => &.{ "[1,2,3]", "[]", "[0]", "[-1,0,1]", "[3,1,2]", "[5,5,5]", "[1.5,2.5,-0.25]", "[1e9,-1e9]", "[0.1,0.2,0.3]", "[42]" },
         .int_array => &.{ "[1,2,3]", "[]", "[0]", "[-1,0,1]", "[3,1,2]", "[5,5,5]", "[100,-100]", "[2147483647]", "[42]" },
         .string_array => &.{ "[\"a\",\"b\",\"c\"]", "[]", "[\"\"]", "[\"a\"]", "[\"b\",\"a\",\"c\"]", "[\"hello\",\"world\"]", "[\"dup\",\"dup\"]", "[\"ünï\",\"日本\"]", "[\"with space\",\"x\"]" },
+        .char => &.{ "\"a\"", "\"Z\"", "\"0\"", "\" \"", "\"_\"", "\"-\"", "\"\\n\"", "\"~\"", "\"é\"", "\"中\"" },
         .any => &.{ "\"text\"", "null", "0", "1", "-1", "\"\"", "true", "false", "[]", "{}", "[1,2,3]", "{\"a\":1}", "\"a\"", "2.5" },
     };
 }
@@ -95,6 +96,7 @@ fn randomValue(w: *Io.Writer, r: std.Random, t: ParamType) Io.Writer.Error!void 
         .int => try w.print("{d}", .{if (r.boolean()) r.intRangeAtMost(i64, -20, 20) else r.intRangeAtMost(i64, -1000000, 1000000)}),
         .string => try randomString(w, r),
         .bool => try w.writeAll(if (r.boolean()) "true" else "false"),
+        .char => try jsonx.writeString(w, &.{r.intRangeAtMost(u8, ' ', '~')}),
         .number_array, .int_array, .string_array => {
             const elem: ParamType = switch (t) {
                 .number_array => .number,
@@ -117,8 +119,56 @@ fn randomValue(w: *Io.Writer, r: std.Random, t: ParamType) Io.Writer.Error!void 
     }
 }
 
-fn pool(p: Param) []const []const u8 {
-    return edges(p.type);
+fn bounded(p: Param) bool {
+    return (p.min != null or p.max != null) and (p.type == .int or p.type == .int_array);
+}
+
+fn inBounds(p: Param, text: []const u8) bool {
+    const v = std.fmt.parseInt(i64, text, 10) catch return true;
+    return v >= (p.min orelse v) and v <= (p.max orelse v);
+}
+
+/// Edge values for `p`. Integers outside its bounds are left out and the
+/// bounds themselves are added.
+fn pool(a: Allocator, p: Param) ![]const []const u8 {
+    const all = edges(p.type);
+    if (!bounded(p)) return all;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (all) |e| {
+        var it = std.mem.tokenizeAny(u8, e, "[],");
+        const fits = while (it.next()) |n| {
+            if (!inBounds(p, n)) break false;
+        } else true;
+        if (fits) try out.append(a, e);
+    }
+    for ([_]?i64{ p.min, p.max }) |limit| {
+        const v = limit orelse continue;
+        const text = if (p.type == .int) try std.fmt.allocPrint(a, "{d}", .{v}) else try std.fmt.allocPrint(a, "[{d}]", .{v});
+        for (out.items) |e| {
+            if (std.mem.eql(u8, e, text)) break;
+        } else try out.append(a, text);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn boundedInt(r: std.Random, p: Param) i64 {
+    const lo = p.min orelse @min(-1000000, p.max orelse 0);
+    const hi = @max(lo, p.max orelse @max(1000000, lo));
+    // Half the values are small, where most branches are.
+    const near_lo = std.math.clamp(@as(i64, -20), lo, hi);
+    const near_hi = std.math.clamp(@as(i64, 20), lo, hi);
+    return if (r.boolean()) r.intRangeAtMost(i64, near_lo, near_hi) else r.intRangeAtMost(i64, @max(lo, -1000000), @max(@max(lo, -1000000), @min(hi, 1000000)));
+}
+
+fn randomFor(w: *Io.Writer, r: std.Random, p: Param) Io.Writer.Error!void {
+    if (!bounded(p)) return randomValue(w, r, p.type);
+    if (p.type == .int) return w.print("{d}", .{boundedInt(r, p)});
+    try w.writeByte('[');
+    for (0..r.uintAtMost(usize, 8)) |i| {
+        if (i != 0) try w.writeByte(',');
+        try w.print("{d}", .{boundedInt(r, p)});
+    }
+    try w.writeByte(']');
 }
 
 const Builder = struct {
@@ -160,20 +210,22 @@ pub fn generate(a: Allocator, params: []const Param, opts: Options) ![]const []c
         return b.out.toOwnedSlice(a);
     }
     const values = try a.alloc([]const u8, params.len);
+    const pools = try a.alloc([]const []const u8, params.len);
+    for (params, pools) |p, *pl| pl.* = try pool(a, p);
 
     // 1. All typical values.
-    for (params, values) |p, *v| v.* = pool(p)[0];
+    for (pools, values) |pl, *v| v.* = pl[0];
     try b.add(try writeCase(a, params, values));
 
     // 2. One parameter at a time through its edge pool (plus null when optional).
     for (params, 0..) |p, i| {
-        for (pool(p)) |edge| {
-            for (params, values) |q, *v| v.* = pool(q)[0];
+        for (pools[i]) |edge| {
+            for (pools, values) |pl, *v| v.* = pl[0];
             values[i] = edge;
             try b.add(try writeCase(a, params, values));
         }
         if (p.optional) {
-            for (params, values) |q, *v| v.* = pool(q)[0];
+            for (pools, values) |pl, *v| v.* = pl[0];
             values[i] = "null";
             try b.add(try writeCase(a, params, values));
         }
@@ -190,11 +242,11 @@ pub fn generate(a: Allocator, params: []const Param, opts: Options) ![]const []c
         try aw.writer.writeByte('[');
         for (params, 0..) |p, i| {
             if (i != 0) try aw.writer.writeByte(',');
-            const pl = pool(p);
+            const pl = pools[i];
             if (r.boolean()) {
                 try aw.writer.writeAll(pl[r.uintLessThan(usize, pl.len)]);
             } else {
-                try randomValue(&aw.writer, r, p.type);
+                try randomFor(&aw.writer, r, p);
             }
         }
         try aw.writer.writeByte(']');
@@ -238,6 +290,28 @@ test "generate covers edges, dedups, is deterministic and valid" {
     try std.testing.expect(saw_null);
     // typical + edges for each param + null + samples
     try std.testing.expect(one.len >= edges(.string).len + edges(.int).len);
+}
+
+test "integer bounds limit every generated value" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const params = [_]Param{
+        .{ .name = "b", .type = .int, .min = 0, .max = 255 },
+        .{ .name = "xs", .type = .int_array, .min = -128, .max = 127 },
+        .{ .name = "n", .type = .int, .min = 0 },
+        .{ .name = "far", .type = .int, .min = 5000000, .max = 5000010 },
+    };
+    var saw_max = false;
+    for (try generate(a, &params, .{ .samples = 200 })) |text| {
+        const v = (try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{})).array.items;
+        try std.testing.expect(v[0].integer >= 0 and v[0].integer <= 255);
+        if (v[0].integer == 255) saw_max = true;
+        for (v[1].array.items) |x| try std.testing.expect(x.integer >= -128 and x.integer <= 127);
+        try std.testing.expect(v[2].integer >= 0);
+        try std.testing.expect(v[3].integer >= 5000000 and v[3].integer <= 5000010);
+    }
+    try std.testing.expect(saw_max);
 }
 
 test "generate respects max_cases and zero params" {

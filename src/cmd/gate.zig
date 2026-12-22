@@ -139,7 +139,13 @@ fn checkUnit(c: *cli.Ctx, u: unit_mod.Unit, args: cli.Parsed) !GateResult {
 
     const min_coverage = try cli.parseFloat(c, args, "min-coverage", u.cfg.config.min_coverage);
     if (min_coverage > 0 and !u.isCli()) {
-        if (stable > 0) {
+        if (!runtime.adapterOf(u).cover) {
+            add(c, &checks, .{
+                .name = "coverage",
+                .state = .fail,
+                .detail = std.fmt.allocPrint(c.arena, "line coverage is not available for {s}; drop --min-coverage", .{u.manifest.lang_().displayName()}) catch "",
+            }, json_out);
+        } else if (stable > 0) {
             const s = try coverage.measure(c, u, try cli.jobCount(c, args, u.cfg.config.jobs));
             const pct = s.percent();
             const ok = pct + 1e-9 >= min_coverage;

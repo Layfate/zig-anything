@@ -1,8 +1,14 @@
 //! End-to-end tests: drive the real zig-anything binary through complete
-//! workflows on fixture projects in JavaScript, TypeScript and Python.
+//! workflows on fixture projects.
 //!
-//! usage: e2e <zig-anything-exe> <fixtures-dir> <examples-dir>
-//! Requires `node` (22.6+, 23.6+ for TypeScript), Python 3 and `zig` on PATH.
+//! usage: e2e <zig-anything-exe> <fixtures-dir> <examples-dir> <langs-dir> <group>
+//!
+//! The tests are split into groups that share nothing, each with its own
+//! work directory, so `zig build e2e` runs them in parallel (`-De2e=rust,c`
+//! picks some). Every group needs `zig` on PATH. The core groups need `node`
+//! (22.6+, 23.6+ for TypeScript) and Python 3; a language group needs that
+//! language's tools and is skipped, visibly, without them. With
+//! ZA_E2E_REQUIRE=1 a missing tool is a failure instead.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -99,6 +105,24 @@ const Scenario = struct {
     function: []const u8,
     solution: []const u8,
 };
+
+const scenarios = [_]Scenario{
+    .{ .label = "javascript: slugify", .source = "js/textutil.mjs", .function = "slugify", .solution = "slugify.zig" },
+    .{ .label = "typescript: mean", .source = "ts/stats.ts", .function = "mean", .solution = "mean.zig" },
+    .{ .label = "python: digit_sum", .source = "py/mathutil.py", .function = "digit_sum", .solution = "digit_sum.zig" },
+};
+
+/// The scenarios as finished units, for groups that start from there.
+fn finished(c: *Ctx) !void {
+    std.debug.print("prepare finished units\n", .{});
+    for (scenarios) |s| {
+        _ = try cli(c, c.work, &.{ "init", s.source, s.function });
+        _ = try cli(c, c.work, &.{ "record", s.function });
+        try copyFile(c, join(c, &.{ c.work, "solutions", s.solution }), join(c, &.{ c.work, "zig-port", s.function, "src", "port.zig" }));
+        const r = try cli(c, c.work, &.{ "diff", s.function });
+        expect(c, s.label, r, 0, "cases match");
+    }
+}
 
 fn workflow(c: *Ctx, s: Scenario) !void {
     std.debug.print("{s}\n", .{s.label});
@@ -246,8 +270,8 @@ fn listing(c: *Ctx, dir_path: []const u8) []const u8 {
     return std.mem.join(c.a, ",", names.items) catch @panic("OOM");
 }
 
-/// Side effects, the native bridge, the sandbox and reproducibility.
-fn advanced(c: *Ctx) !void {
+/// Side effects, the native bridge and the sandbox.
+fn effects(c: *Ctx) !void {
     std.debug.print("side effects and the native bridge\n", .{});
     var r = try cli(c, c.work, &.{ "init", "js/vec.mjs", "scaleInPlace" });
     expect(c, "init a function that mutates its argument", r, 0, "created");
@@ -313,9 +337,13 @@ fn advanced(c: *Ctx) !void {
     r = try cli(c, c.work, &.{ "record", "save_note", "--sandbox", "--samples", "4" });
     expect(c, "record --sandbox reports blocked writes (python)", r, 0, "the sandbox blocked");
     check(c, "the sandbox kept python from writing files", std.mem.eql(u8, py_before, listing(c, py_dir)), r);
+}
 
+/// Reproducibility, planning and integration of finished ports.
+fn integration(c: *Ctx) !void {
+    try finished(c);
     std.debug.print("reproducibility\n", .{});
-    r = try cli(c, c.work, &.{ "record", "slugify", "--check" });
+    var r = try cli(c, c.work, &.{ "record", "slugify", "--check" });
     expect(c, "record --check confirms a reproducible recording", r, 0, "reproducible");
     check(c, "record writes recording.json", (Io.Dir.cwd().access(c.io, join(c, &.{ c.work, "zig-port", "slugify", "recording.json" }), .{}) catch null) != null, r);
     const slug_cases = join(c, &.{ c.work, "zig-port", "slugify", "cases.jsonl" });
@@ -455,6 +483,7 @@ fn coverageChecks(c: *Ctx) !void {
 }
 
 fn regressions(c: *Ctx) !void {
+    try finished(c);
     std.debug.print("regressions and error handling\n", .{});
     const unit_src = join(c, &.{ c.work, "zig-port", "slugify", "src", "port.zig" });
 
@@ -659,38 +688,316 @@ fn examples(c: *Ctx, examples_dir: []const u8) !void {
     expect(c, "the port still passes on the fuzzed inputs", r, 0, "PASSED");
 }
 
+// ------------------------------------------------------------- languages
+
+/// A function that is only recorded: what the recording must contain.
+const Recorded = struct {
+    function: []const u8,
+    /// Written to inputs.jsonl when not empty.
+    inputs: []const u8 = "",
+    needles: []const []const u8,
+};
+
+/// A tool a group needs: its config key and how to ask for a version.
+const Tool = struct { key: []const u8, default: []const u8, version: []const u8 };
+
+const Language = struct {
+    name: []const u8,
+    source: []const u8,
+    tools: []const Tool,
+    /// Names of the three functions ported in every language.
+    slugify: []const u8 = "slugify",
+    mean: []const u8 = "mean",
+    scale: []const u8 = "scale",
+    recorded: []const Recorded,
+    /// A function `init` must refuse, and why.
+    refused: ?struct { function: []const u8, why: []const u8 } = null,
+    /// A file that only compiles together with a second one, `shout`'s
+    /// source and what it needs.
+    sources: ?struct { file: []const u8, needs: []const u8 } = null,
+    /// A function with a type the scanner does not know: recorded from
+    /// hand-written inputs only.
+    untyped: ?struct { function: []const u8, input: []const u8, expect: []const u8 } = null,
+    coverage: bool = false,
+    captures_output: bool = true,
+};
+
+const powershell_exe = if (builtin.os.tag == .windows) "powershell" else "pwsh";
+const jdk: Tool = .{ .key = "JAVAC", .default = "javac", .version = "-version" };
+
+const languages = [_]Language{
+    .{
+        .name = "rust",
+        .captures_output = false,
+        .source = "text.rs",
+        .tools = &.{.{ .key = "RUSTC", .default = "rustc", .version = "--version" }},
+        .recorded = &.{
+            .{ .function = "longest", .needles = &.{ "[[]],\"expect\":{\"ok\":null}", "[[\"b\",\"a\",\"c\"]],\"expect\":{\"ok\":\"b\"}" } },
+            .{ .function = "count_char", .needles = &.{"[\"a\",\"a\",true],\"expect\":{\"ok\":1}"} },
+            .{ .function = "checksum", .needles = &.{ "[[1,2,3],3],\"expect\":{\"ok\":9}", "[[255],3],\"expect\":{\"err\":\"Panic\",\"msg\":\"checksum overflow\"}" } },
+        },
+        .refused = .{ .function = "largest", .why = "generic Rust functions" },
+    },
+    .{
+        .name = "c",
+        .captures_output = false,
+        .source = "text.c",
+        .sources = .{ .file = "shout.c", .needs = "helper.c" },
+        .untyped = .{ .function = "weigh", .input = "[5,3,1.5]\n", .expect = "[5,3,1.5],\"expect\":{\"ok\":16}" },
+        .tools = &.{},
+        .recorded = &.{
+            // `abort()` ends the process; the other cases are still recorded.
+            .{ .function = "mean", .needles = &.{ "[[]],\"expect\":{\"err\":\"Crash\"", "[[1,2,3]],\"expect\":{\"ok\":2.0}" } },
+            .{ .function = "longest", .needles = &.{ "[[]],\"expect\":{\"ok\":null}", "[[\"hello\",\"world\"]],\"expect\":{\"ok\":\"hello\"}" } },
+            .{ .function = "blank", .needles = &.{"[\"a\"],\"expect\":{\"ok\":{\"$bytes\":[255]}"} },
+        },
+    },
+    .{
+        .name = "java",
+        .source = "src/com/acme/Text.java",
+        .tools = &.{jdk},
+        .recorded = &.{
+            .{ .function = "longest", .needles = &.{"[[\"a\"]],\"expect\":{\"ok\":\"a\",\"out\":\"longest: a\\u000a\"}"} },
+            .{ .function = "countChar", .needles = &.{"[\"a\",\"a\",true],\"expect\":{\"ok\":1}"} },
+            .{ .function = "limited", .needles = &.{ "[0],\"expect\":{\"err\":\"Crash\"", "[3],\"expect\":{\"ok\":3}" } },
+            .{ .function = "corners", .inputs = "[0.1,\"\u{1f600}\"]\n", .needles = &.{ "{\"$bytes\":[237,160,189]}", "9223372036854775807", "0.10000000149011612" } },
+        },
+    },
+    .{
+        .name = "kotlin",
+        .source = "text.kt",
+        .sources = .{ .file = "shout.kt", .needs = "helper.kt" },
+        .tools = &.{ jdk, .{ .key = "KOTLINC", .default = "kotlinc", .version = "-version" } },
+        .recorded = &.{
+            .{ .function = "range", .needles = &.{ "[[1,2,3]],\"expect\":{\"ok\":{\"low\":1,\"high\":3}}", "NoSuchElementException" } },
+            .{ .function = "countChar", .needles = &.{"[\"a\",\"a\",true],\"expect\":{\"ok\":1}"} },
+        },
+    },
+    .{
+        .name = "csharp",
+        .source = "Text.cs",
+        .sources = .{ .file = "Shout.cs", .needs = "Helper.cs" },
+        .tools = &.{.{ .key = "DOTNET", .default = "dotnet", .version = "--version" }},
+        .recorded = &.{
+            .{ .function = "Longest", .needles = &.{"[[\"a\"]],\"expect\":{\"ok\":\"a\",\"out\":\"longest: a\\u000a\"}"} },
+            .{ .function = "CountChar", .needles = &.{"[\"a\",\"a\",true],\"expect\":{\"ok\":1}"} },
+            .{ .function = "Limited", .needles = &.{ "[0],\"expect\":{\"err\":\"Crash\"", "[255],\"expect\":{\"err\":\"OverflowException\"", "[3],\"expect\":{\"ok\":4}" } },
+        },
+    },
+    .{
+        .name = "swift",
+        .captures_output = false,
+        .source = "text.swift",
+        .sources = .{ .file = "shout.swift", .needs = "helper.swift" },
+        .tools = &.{.{ .key = "SWIFTC", .default = "swiftc", .version = "--version" }},
+        .recorded = &.{
+            .{ .function = "longest", .needles = &.{ "[[],3],\"expect\":{\"ok\":null}", "[[\"b\",\"a\",\"c\"],3],\"expect\":{\"ok\":\"b\"}" } },
+            // An arithmetic overflow traps.
+            .{ .function = "checksum", .needles = &.{ "[[1,2,3]],\"expect\":{\"ok\":6}", "\"err\":\"Crash\"" } },
+            .{ .function = "range", .needles = &.{"[[1,2,3]],\"expect\":{\"ok\":{\"low\":1,\"high\":3}}"} },
+        },
+    },
+    .{
+        .name = "ruby",
+        .source = "text.rb",
+        .tools = &.{.{ .key = "RUBY", .default = "ruby", .version = "--version" }},
+        .recorded = &.{
+            .{ .function = "longest", .needles = &.{"[[]],\"expect\":{\"ok\":null}"} },
+            .{ .function = "palindrome?", .needles = &.{"[\"racecar\"],\"expect\":{\"ok\":true,\"out\":\"checking\\n\"}"} },
+        },
+        .coverage = true,
+    },
+    .{
+        .name = "php",
+        .source = "text.php",
+        .tools = &.{.{ .key = "PHP", .default = "php", .version = "--version" }},
+        .recorded = &.{
+            .{ .function = "longest", .needles = &.{"[[\"a\"]],\"expect\":{\"ok\":\"a\",\"out\":\"longest: a\\n\"}"} },
+            // `exit` stops the process, and byte offsets cut characters.
+            .{ .function = "head", .inputs = "[\"\u{e9}\",1]\n", .needles = &.{ "[\"hello world\",0],\"expect\":{\"err\":\"Crash\"", "[\"hello world\",3],\"expect\":{\"ok\":\"hel\"}", "{\"$bytes\":[195]}" } },
+        },
+    },
+    .{
+        .name = "powershell",
+        .captures_output = false,
+        .source = "text.ps1",
+        .tools = &.{.{ .key = "POWERSHELL", .default = powershell_exe, .version = "-Help" }},
+        .slugify = "ConvertTo-Slug",
+        .recorded = &.{
+            .{ .function = "Get-Longest", .needles = &.{"[[\"b\",\"a\",\"c\"],true],\"expect\":{\"ok\":\"B\"}"} },
+            .{ .function = "Get-Evens", .needles = &.{ "[[1,2,3]],\"expect\":{\"ok\":[2]}", "[[]],\"expect\":{\"ok\":[]}" } },
+            .{ .function = "Get-Info", .needles = &.{ "[0],\"expect\":{\"err\":\"Crash\"", "{\"Id\":3,\"Date\":\"2024-01-02T03:04:05\",\"Tags\":[\"a\",\"b\"]}" } },
+        },
+    },
+};
+
+/// True when the tools exist. Without them the group is skipped, or fails
+/// when ZA_E2E_REQUIRE says that they must be there.
+fn hasTools(c: *Ctx, l: Language, env: *const std.process.Environ.Map) !bool {
+    for (l.tools) |t| {
+        const configured = env.get(try std.fmt.allocPrint(c.a, "ZIG_ANYTHING_{s}", .{t.key})) orelse t.default;
+        // A bare name may be a script (kotlinc.bat): ask zig-anything's own
+        // way of starting it by running the version command.
+        if (runTool(c, c.work, &.{ configured, t.version })) |_| continue else |_| {}
+        const required = std.mem.eql(u8, env.get("ZA_E2E_REQUIRE") orelse "", "1");
+        std.debug.print("{s} {s}: `{s}` is not installed\n", .{ if (required) "  FAIL " else "SKIPPED", l.name, configured });
+        if (required) c.failures += 1;
+        return false;
+    }
+    return true;
+}
+
+/// Installs a shared solution as the port of `function`.
+fn solve(c: *Ctx, langs_dir: []const u8, file: []const u8, function: []const u8) !void {
+    const text = try Io.Dir.cwd().readFileAlloc(c.io, join(c, &.{ langs_dir, "solutions", file }), c.a, .unlimited);
+    const from = try std.fmt.allocPrint(c.a, "pub fn {s}(", .{file[0 .. file.len - ".zig".len]});
+    const to = try std.fmt.allocPrint(c.a, "pub fn @\"{s}\"(", .{function});
+    const port = try std.mem.replaceOwned(u8, c.a, text, from, to);
+    try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = join(c, &.{ c.work, "zig-port", function, "src", "port.zig" }), .data = port });
+}
+
+fn casesOf(c: *Ctx, function: []const u8) []const u8 {
+    const dir = std.mem.trimEnd(u8, function, "?");
+    return Io.Dir.cwd().readFileAlloc(c.io, join(c, &.{ c.work, "zig-port", dir, "cases.jsonl" }), c.a, .unlimited) catch "";
+}
+
+fn language(c: *Ctx, langs_dir: []const u8, l: Language, env: *const std.process.Environ.Map) !void {
+    std.debug.print("{s}\n", .{l.name});
+    if (!try hasTools(c, l, env)) return;
+    // Room for slow compilers on busy machines.
+    try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = join(c, &.{ c.work, "zig-anything.json" }), .data = "{\"samples\": 24, \"timeout\": 600}\n" });
+
+    var r = try cli(c, c.work, &.{ "scan", l.source });
+    expect(c, "scan lists the functions", r, 0, l.slugify);
+    r = try cli(c, c.work, &.{ "plan", "." });
+    expect(c, "plan lists the functions", r, 0, l.mean);
+
+    r = try cli(c, c.work, &.{ "init", l.source, l.slugify });
+    expect(c, "init creates the unit", r, 0, "created");
+    r = try cli(c, c.work, &.{ "record", l.slugify, "--sandbox" });
+    expect(c, "record --sandbox is refused, not ignored", r, 3, "the sandbox is not available");
+    r = try cli(c, c.work, &.{ "record", l.slugify });
+    expect(c, "record a string function", r, 0, "recorded");
+    r = try cli(c, c.work, &.{ "diff", l.slugify });
+    expect(c, "diff fails on the stub", r, 1, "cases match");
+    try solve(c, langs_dir, "slugify.zig", l.slugify);
+    r = try cli(c, c.work, &.{ "gate", l.slugify, "--check-original" });
+    expect(c, "the port passes, and the original reproduces its recording", r, 0, "PASSED");
+    r = try cli(c, c.work, &.{ "bench", l.slugify, "--runs", "1", "--target-ms", "20" });
+    expect(c, "bench times the original and the port", r, 0, "verdict:");
+    r = try cli(c, c.work, &.{ "bridge", l.slugify });
+    expect(c, "bridge is refused with a reason", r, 3, "bridge does not support");
+    r = try cli(c, c.work, &.{ "integrate", l.slugify });
+    expect(c, "integrate is refused with a reason", r, 3, "integrate does not support");
+    r = try cli(c, c.work, &.{ "coverage", l.slugify });
+    if (l.coverage) {
+        expect(c, "coverage measures the original", r, 0, "100.0%");
+        r = try cli(c, c.work, &.{ "fuzz", l.slugify, "--rounds", "1", "--batch", "20" });
+        expect(c, "fuzz runs the original with coverage", r, 0, "fuzzing");
+    } else {
+        expect(c, "coverage is refused with a reason", r, 3, "is not supported");
+        r = try cli(c, c.work, &.{ "gate", l.slugify, "--min-coverage", "50" });
+        expect(c, "gate --min-coverage fails instead of passing unmeasured", r, 1, "line coverage is not available");
+    }
+
+    _ = try cli(c, c.work, &.{ "init", l.source, l.mean });
+    r = try cli(c, c.work, &.{ "record", l.mean });
+    expect(c, "record a function that fails for one input", r, 0, "threw     1");
+    try solve(c, langs_dir, "mean.zig", l.mean);
+    r = try cli(c, c.work, &.{ "diff", l.mean });
+    expect(c, "numbers match exactly and the error matches", r, 0, "cases match");
+
+    _ = try cli(c, c.work, &.{ "init", l.source, l.scale });
+    r = try cli(c, c.work, &.{ "record", l.scale, "--effects" });
+    check(c, "record --effects sees the changed argument", r.code == 0 and std.mem.indexOf(u8, casesOf(c, l.scale), "\"mut\":[[") != null, r);
+    check(c, "record says so when printed output is not recorded", (std.mem.indexOf(u8, r.out, "prints is not recorded") == null) == l.captures_output, r);
+    try solve(c, langs_dir, "scale.zig", l.scale);
+    r = try cli(c, c.work, &.{ "diff", l.scale });
+    expect(c, "the port changes its argument the same way", r, 0, "cases match");
+
+    for (l.recorded) |f| {
+        _ = try cli(c, c.work, &.{ "init", l.source, f.function });
+        if (f.inputs.len > 0) try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = join(c, &.{ c.work, "zig-port", f.function, "inputs.jsonl" }), .data = f.inputs });
+        // `--no-verify` here would hide a flaky recorder.
+        r = try cli(c, c.work, &.{ "record", f.function, "--effects" });
+        const text = casesOf(c, f.function);
+        for (f.needles) |n| {
+            const ok = r.code == 0 and std.mem.indexOf(u8, text, n) != null and std.mem.indexOf(u8, text, "\"flaky\"") == null;
+            check(c, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ f.function, n }), ok, r);
+        }
+    }
+    if (l.untyped) |x| {
+        _ = try cli(c, c.work, &.{ "init", l.source, x.function });
+        r = try cli(c, c.work, &.{ "record", x.function });
+        expect(c, "record explains a parameter it cannot generate values for", r, 3, "inputs.jsonl");
+        try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = join(c, &.{ c.work, "zig-port", x.function, "inputs.jsonl" }), .data = x.input });
+        r = try cli(c, c.work, &.{ "record", x.function, "--no-generate" });
+        check(c, "record uses the hand-written inputs", r.code == 0 and std.mem.indexOf(u8, casesOf(c, x.function), x.expect) != null, r);
+    }
+    if (l.sources) |x| {
+        _ = try cli(c, c.work, &.{ "init", x.file, "shout" });
+        r = try cli(c, c.work, &.{ "record", "shout" });
+        expect(c, "a missing second source file is a compile error", r, 3, "could not compile");
+        const json = try std.fmt.allocPrint(c.a, "{{\"sources\": [\"{s}\"], \"samples\": 8, \"timeout\": 600}}\n", .{x.needs});
+        try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = join(c, &.{ c.work, "zig-anything.json" }), .data = json });
+        r = try cli(c, c.work, &.{ "record", "shout" });
+        check(c, "\"sources\" are compiled with the original", r.code == 0 and std.mem.indexOf(u8, casesOf(c, "shout"), "[3],\"expect\":{\"ok\":\"!!!\"}") != null, r);
+    }
+    if (l.refused) |x| {
+        r = try cli(c, c.work, &.{ "init", l.source, x.function });
+        expect(c, "init refuses a function it cannot call", r, 3, x.why);
+    }
+}
+
+// ----------------------------------------------------------------- groups
+
+/// Runs one group in its own work directory.
+fn runGroup(c: *Ctx, group: []const u8, examples_dir: []const u8, langs_dir: []const u8, env: *const std.process.Environ.Map) !void {
+    const Group = enum { units, effects, integration, coverage, regressions, mcp, examples };
+    if (std.meta.stringToEnum(Group, group)) |g| return switch (g) {
+        .units => {
+            for (scenarios) |s| try workflow(c, s);
+            try programWorkflow(c);
+            try gateAll(c);
+        },
+        .effects => effects(c),
+        .integration => integration(c),
+        .coverage => coverageChecks(c),
+        .regressions => regressions(c),
+        .mcp => mcp(c),
+        .examples => examples(c, examples_dir),
+    };
+    for (languages) |l| if (std.mem.eql(u8, l.name, group)) return language(c, langs_dir, l, env);
+    std.debug.print("unknown group '{s}'\n", .{group});
+    c.failures += 1;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const args = try init.minimal.args.toSlice(a);
-    if (args.len < 4) {
-        std.debug.print("usage: e2e <zig-anything-exe> <fixtures-dir> <examples-dir>\n", .{});
+    if (args.len != 6) {
+        std.debug.print("usage: e2e <zig-anything-exe> <fixtures-dir> <examples-dir> <langs-dir> <group>\n", .{});
         return 2;
     }
     const cwd = try std.process.currentPathAlloc(io, a);
-    const exe = try std.fs.path.resolveAlloc(a, &.{ cwd, args[1] });
-    const fixtures = try std.fs.path.resolveAlloc(a, &.{ cwd, args[2] });
-    const examples_dir = try std.fs.path.resolveAlloc(a, &.{ cwd, args[3] });
-    const work = try std.fs.path.join(a, &.{ cwd, ".zig-cache", "e2e-work" });
+    var paths: [4][]const u8 = undefined;
+    for (&paths, args[1..5]) |*p, arg| p.* = try std.fs.path.resolveAlloc(a, &.{ cwd, arg });
+    const exe, const fixtures, const examples_dir, const langs_dir = paths;
+    const group = args[5];
+    const work = try std.fs.path.join(a, &.{ cwd, ".zig-cache", "e2e", group });
     Io.Dir.cwd().deleteTree(io, work) catch {};
     try Io.Dir.cwd().createDirPath(io, work);
-    try copyTree(io, a, fixtures, work);
+    const lang_project = std.fs.path.join(a, &.{ langs_dir, group }) catch unreachable;
+    const is_language = if (Io.Dir.cwd().access(io, lang_project, .{})) true else |_| false;
+    try copyTree(io, a, if (is_language) lang_project else fixtures, work);
 
     var c: Ctx = .{ .io = io, .a = a, .exe = exe, .work = work };
-    try workflow(&c, .{ .label = "javascript: slugify", .source = "js/textutil.mjs", .function = "slugify", .solution = "slugify.zig" });
-    try workflow(&c, .{ .label = "typescript: mean", .source = "ts/stats.ts", .function = "mean", .solution = "mean.zig" });
-    try workflow(&c, .{ .label = "python: digit_sum", .source = "py/mathutil.py", .function = "digit_sum", .solution = "digit_sum.zig" });
-    try programWorkflow(&c);
-    try gateAll(&c);
-    try advanced(&c);
-    try coverageChecks(&c);
-    try regressions(&c);
-    try mcp(&c);
-    try examples(&c, examples_dir);
+    try runGroup(&c, group, examples_dir, langs_dir, init.environ_map);
 
-    std.debug.print("\n{d} passed, {d} failed\n", .{ c.passed, c.failures });
+    std.debug.print("{s}: {d} passed, {d} failed\n", .{ group, c.passed, c.failures });
     if (c.failures == 0) Io.Dir.cwd().deleteTree(io, work) catch {};
     return if (c.failures == 0) 0 else 1;
 }

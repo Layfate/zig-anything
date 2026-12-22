@@ -1,4 +1,4 @@
-//! zig-anything: port JavaScript, TypeScript and Python code to Zig one
+//! zig-anything: port code to Zig one
 //! function at a time, proving each port against the original's recorded
 //! behavior.
 
@@ -62,8 +62,11 @@ const help_flag: cli.Flag = .{ .name = "help", .help = "show help for this comma
 
 fn printMainHelp(c: *cli.Ctx) void {
     c.print(
-        \\{s}zig-anything{s} {s}: port JS, TS and Python functions, and whole command-line
-        \\programs, to Zig one piece at a time, proven against the original's recorded behavior.
+        \\{s}zig-anything{s} {s}: port functions, and whole command-line programs, to Zig
+        \\one piece at a time, proven against the original's recorded behavior.
+        \\
+        \\functions: JavaScript, TypeScript, Python, Rust, C, Java, Kotlin, C#, Swift, Ruby, PHP,
+        \\PowerShell. programs: any language.
         \\
         \\{s}usage:{s} zig-anything <command> [arguments] [flags]
         \\
@@ -112,6 +115,9 @@ fn printConfigHelp(c: *cli.Ctx) void {
         \\    "units_dir": "zig-port",        where `init` creates units
         \\    "node": ["node"],               command used for .js/.ts sources
         \\    "python": ["{s}"],{s}       command used for .py sources
+        \\    "ruby", "php", "powershell", "rustc", "cc", "java", "javac", "kotlinc",
+        \\    "dotnet", "swiftc"              the same for the other languages ("cc" is `zig cc`)
+        \\    "sources": [],                  files compiled with a C, C#, Java, Kotlin or Swift original
         \\    "zig": "zig",                   compiler used to build units
         \\    "samples": 64,                  random cases per recording
         \\    "seed": 1,                      seed for reproducible recordings
@@ -121,7 +127,8 @@ fn printConfigHelp(c: *cli.Ctx) void {
         \\    "min_coverage": 0               gate: minimum line coverage in percent (0 = off)
         \\  }}
         \\
-        \\environment overrides: ZIG_ANYTHING_NODE, ZIG_ANYTHING_PYTHON, ZIG, NO_COLOR
+        \\environment overrides: ZIG_ANYTHING_<COMMAND> (such as ZIG_ANYTHING_NODE or
+        \\ZIG_ANYTHING_RUSTC), ZIG, NO_COLOR
         \\
     , .{
         c.s(.bold),                                              c.s(.reset),                                 config.file_name,
